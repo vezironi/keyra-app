@@ -16,7 +16,7 @@ export interface RecoveryProps {
   localExists: boolean;
   local?: VaultData;
   onCancel: () => void;
-  onDone: (state: CacheState, note?: string) => void;
+  onDone: (state: CacheState, note?: string, downloading?: boolean) => void;
   onRolledBack: () => void;
   onSignIn: (message: string, email: string, server: string) => void;
   /** `accountExists`: the cache JSON of the (kept) account file, opened with the new password. */

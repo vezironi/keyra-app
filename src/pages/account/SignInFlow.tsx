@@ -18,7 +18,7 @@ export interface SignInProps {
   message?: string;
   onCancel: () => void;
   onRecover: (email: string, server: string) => void;
-  onDone: (state: CacheState, note?: string) => void;
+  onDone: (state: CacheState, note?: string, downloading?: boolean) => void;
   onRolledBack: () => void;
 }
 

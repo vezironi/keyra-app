@@ -6,7 +6,7 @@ import { join, normalizeIds, split } from "../sync/records";
 import { sync as runEngine, type CacheState } from "../sync/engine";
 import { freshCache, parseCache, serializeCache } from "../sync/cache";
 import { FakeServer, fakeTransport, fromB64 } from "../sync/fakeServer";
-import { classify, finishImportRetry, finishLink, finishMove, sameVault, withoutImport, importIntoAccount, joinLocalVault, type ImportMarker, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
+import { classify, finishImportRetry, finishLink, finishMove, sameVault, withoutImport, importIntoAccount, joinLocalVault, type ImportMarker, legacyAttachmentIds, linkLocalVault, prepareLocalVault, pullAccount, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LEGACY_A = "0123456789abcdef0123456789abcdef";
@@ -520,5 +520,152 @@ describe("strict vault identity for the import retry", () => {
     expect(res.error).toBe("write_failed:disk full");
     expect(res.state.importedFrom).toEqual(marker);
     expect(f.forgotten).toBe(false);
+  });
+});
+
+describe("pullAccount: the first pull keeps an existing account cache", () => {
+  /** A device that synced the account, then edited offline (unsynced), with device-local settings. */
+  async function existing(server: FakeServer) {
+    const base = normalizeIds(remoteVault());
+    const first = await runEngine(freshCache(base), base, fakeTransport(server));
+    const x = first.data.items[0];
+    const data: VaultData = {
+      ...first.data,
+      items: [{ ...x, name: "edited offline", updatedAt: "2026-12-01T00:00:00.000Z" }],
+      settings: { ...first.data.settings, autoLockMinutes: 42, theme: "dark" },
+      lastAutoBackup: "2026-12-01T00:00:00.000Z",
+    };
+    const state: CacheState = { ...first.state, data };
+    return { json: serializeCache(state, data), state, data, id: x.id };
+  }
+
+  it("runs the engine on the existing cache: unsynced edits and device-local settings survive", async () => {
+    const server = new FakeServer();
+    const ex = await existing(server);
+    const f = fakeDeps(server);
+    const res = await pullAccount({ ...f.deps, load: async () => ex.json });
+    expect(res.error).toBeUndefined();
+    const saved = parseCache(f.saved);
+    expect(saved.data.items.find((i) => i.id === ex.id)?.name).toBe("edited offline");
+    expect(saved.data.settings.autoLockMinutes).toBe(42);
+    expect(saved.data.settings.theme).toBe("dark");
+    expect(saved.data.lastAutoBackup).toBe("2026-12-01T00:00:00.000Z");
+    // The edit went to the server too.
+    expect(server.plain(ex.id)).toContain("edited offline");
+    expect(res.original.data.items[0].name).toBe("edited offline");
+  });
+
+  it("starts from a fresh cache when there is none yet", async () => {
+    const server = new FakeServer();
+    const other = normalizeIds(remoteVault());
+    await runEngine(freshCache(other), other, fakeTransport(server));
+    const f = fakeDeps(server);
+    const res = await pullAccount({ ...f.deps, load: async () => "" });
+    expect(res.data.items).toHaveLength(1);
+    expect(parseCache(f.saved).data.items).toHaveLength(1);
+  });
+
+  it("writes nothing when the pull fails", async () => {
+    const server = new FakeServer();
+    const ex = await existing(server);
+    const f = fakeDeps(server);
+    let saves = 0;
+    const removed: string[][] = [];
+    const res = await pullAccount({
+      ...f.deps,
+      sync: (s, d) => runEngine(s, d, { ...fakeTransport(server), pull: async () => Promise.reject("offline") }),
+      save: async () => void saves++,
+      removeLocal: async (ids) => void removed.push(ids),
+      load: async () => ex.json,
+    });
+    expect(res.error).toBe("offline");
+    expect(saves).toBe(0);
+    expect(removed).toEqual([]);
+    // Continuing offline uses the existing cache, never an empty one.
+    expect(res.state.data.items[0].name).toBe("edited offline");
+  });
+
+  it("never treats an unreadable cache as empty", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    let saves = 0;
+    await expect(pullAccount({ ...f.deps, save: async () => void saves++, load: async () => "{not json" })).rejects.toBe("invalid_cache");
+    expect(saves).toBe(0);
+  });
+
+  it("a failed keepAccount import restores the original cache (pre-pull), with its device-local settings", async () => {
+    const server = new FakeServer();
+    const ex = await existing(server);
+    const f = fakeDeps(server);
+    const pulled = await pullAccount({ ...f.deps, load: async () => ex.json });
+    const marker: ImportMarker = { vaultModifiedMs: 1, vaultSize: 1, at: "2026-12-12T00:00:00.000Z", retireIds: [], skipped: 0 };
+    const p = await prepareLocalVault({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })) }, async () => ({ converted: [], skipped: [] }));
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { keepAccount: true, marker, original: pulled.original });
+    expect(res.outcome).toBe("failed");
+    expect(res.restored).toBe(true);
+    expect(f.saved).toBe(serializeCache(pulled.original, pulled.original.data));
+    expect(res.state).toEqual(pulled.original);
+  });
+
+  it("a keepAccount import keeps the account's device-local settings, not the leftover vault's", async () => {
+    const server = new FakeServer();
+    const ex = await existing(server);
+    const f = fakeDeps(server);
+    const pulled = await pullAccount({ ...f.deps, load: async () => ex.json });
+    const p = await prepareLocalVault({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })), settings: { ...localVault().settings, autoLockMinutes: 1, theme: "light" } }, async () => ({ converted: [], skipped: [] }));
+    const marker: ImportMarker = { vaultModifiedMs: 1, vaultSize: 1, at: "2026-12-12T00:00:00.000Z", retireIds: [], skipped: 0 };
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { keepAccount: true, marker, original: pulled.original });
+    expect(res.outcome).toBe("done");
+    expect(res.data.settings.autoLockMinutes).toBe(42);
+    expect(res.data.settings.theme).toBe("dark");
+    expect(res.data.lastAutoBackup).toBe("2026-12-01T00:00:00.000Z");
+  });
+});
+
+describe("import marker on every move (stranded vault.keyra is never a fresh import)", () => {
+  const marker: ImportMarker = { vaultModifiedMs: 1765500000000, vaultSize: 1234, at: "2026-12-12T00:00:00.000Z", retireIds: [LEGACY_A], skipped: 0 };
+  const plainPrepared = () => prepareLocalVault({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })) }, async () => ({ converted: [], skipped: [] }));
+
+  it("linkLocalVault writes the marker into the sign-up cache", async () => {
+    let cache = "";
+    const started = await linkLocalVault(await plainPrepared(), async (c) => ((cache = c), kit), marker);
+    expect(parseCache(cache).importedFrom).toEqual(marker);
+    expect(started.state.importedFrom).toEqual(marker);
+  });
+
+  it("a partial link keeps the marker so Settings offers completing it", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const p = await plainPrepared();
+    const started = await linkLocalVault(p, async () => kit, marker);
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), pull: async () => Promise.reject("offline") });
+    const res = await finishLink(p, started.state, f.deps, true);
+    expect(res.outcome).toBe("partial");
+    expect(parseCache(f.saved).importedFrom).toEqual(marker);
+  });
+
+  it("joinLocalVault (onboarding, no keepAccount) records the marker before the first save of merged data", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const pulled = await runEngine(freshCache(), migrate({}), fakeTransport(server));
+    const saves: string[] = [];
+    f.deps.save = async (json) => void saves.push(json);
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
+    const p = await plainPrepared();
+    await joinLocalVault(p, pulled.state, pulled.data, f.deps, { marker });
+    expect(saves.length).toBeGreaterThan(0);
+    expect(parseCache(saves[0]).importedFrom).toEqual(marker);
+  });
+
+  it("joinLocalVault keeps the marker on a partial result", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server, { failUpload: new Set([NEW_A]) });
+    const pulled = await runEngine(freshCache(), migrate({}), fakeTransport(server));
+    const p = await prepareLocalVault(localVault(), async (ids) => ({ converted: ids.map((legacyId, i) => ({ legacyId, id: [NEW_A, NEW_B][i], fileKey: `K${i}` })), skipped: [] }));
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { marker });
+    expect(res.outcome).toBe("partial");
+    expect(res.state.importedFrom).toEqual(marker);
+    expect(parseCache(f.saved).importedFrom).toEqual(marker);
   });
 });

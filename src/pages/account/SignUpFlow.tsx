@@ -9,7 +9,7 @@ import type { VaultData } from "@/lib/types";
 import { t } from "@/i18n";
 import { Busy, checkNewPassword, CodeInput, EmailFields, ErrorText, FlowCard, mailLang, NewPasswordFields, Notice, SubmitButton } from "./common";
 import { RecoveryKit } from "./RecoveryKit";
-import { moveDeps, MoveOutcomeView, SkippedList } from "./moves";
+import { importMarker, moveDeps, MoveOutcomeView, SkippedList } from "./moves";
 
 export interface SignUpProps {
   /** The unlocked local vault to link to the new account (from Settings). */
@@ -91,7 +91,8 @@ export function SignUpFlow({ local, onCancel, onDone, onRolledBack, onSignIn }: 
       if (p.skipped.length && !skippedOk) return setStep({ kind: "skipped", prepared: p });
       setStep({ kind: "working" });
       // The kit comes back right after sign-up; the sync and uploads run after it was shown.
-      const { kit, state } = await linkLocalVault(p, signup);
+      // The marker: a vault.keyra a partial link leaves behind is completed later, never re-imported.
+      const { kit, state } = await linkLocalVault(p, signup, await importMarker(p));
       setStep({ kind: "kit", kit, state, prepared: p });
     } catch (e) {
       setError(e);

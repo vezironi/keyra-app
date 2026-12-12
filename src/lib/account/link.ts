@@ -11,7 +11,7 @@ import { uid } from "../format";
 import { rebase, type CacheState, type ImportMarker, type SyncReport, type SyncResult } from "../sync/engine";
 
 export type { ImportMarker };
-import { freshCache, serializeCache } from "../sync/cache";
+import { freshCache, parseCache, serializeCache } from "../sync/cache";
 import { normalizeIds, SYNCED_SETTINGS } from "../sync/records";
 
 const LEGACY_ID = /^[0-9a-f]{32}$/;
@@ -243,6 +243,46 @@ export interface JoinOptions {
   keepAccount?: boolean;
   /** Recorded in the merged state, so a partial move is completed later rather than re-imported. */
   marker?: ImportMarker;
+  /**
+   * The account cache as it was before this move's pull (`AccountPull.original`): what a
+   * failed `keepAccount` import writes back. Defaults to the pulled state.
+   */
+  original?: CacheState;
+}
+
+/** What `pullAccount` needs: `load` returns the account cache JSON (`""` = nothing pulled yet). */
+export interface PullDeps {
+  load: () => Promise<string>;
+  sync: MoveDeps["sync"];
+  save: MoveDeps["save"];
+  removeLocal: MoveDeps["removeLocal"];
+}
+
+export interface AccountPull {
+  state: CacheState;
+  data: VaultData;
+  /** The sync error; nothing was written then. */
+  error?: string;
+  /** The cache this pull started from. */
+  original: CacheState;
+}
+
+/**
+ * The first pull of a sign-in or move. Runs the engine on this device's existing account
+ * cache (a same-account cache kept by sign-in or recovery, or the account in use for a
+ * leftover import), so unsynced edits and device-local settings survive; a device that has
+ * pulled nothing starts from a fresh cache. Writes (and removes local files) only after a
+ * run without error. Rejects with `invalid_cache` for an unreadable cache: never read as empty.
+ */
+export async function pullAccount(deps: PullDeps): Promise<AccountPull> {
+  const original = parseCache(await deps.load());
+  const r = await deps.sync(original, original.data);
+  const rb = rebase(r, original.data);
+  if (!r.report.error) {
+    await deps.save(serializeCache(rb.state, rb.data));
+    await deps.removeLocal(rb.removeLocal);
+  }
+  return { state: rb.state, data: rb.data, error: r.report.error, original };
 }
 
 /**
@@ -286,8 +326,10 @@ export interface LinkStart {
  * away, before any sync or upload, so the one-time code is shown even if the move is then
  * interrupted. A rejected sign-up changes nothing.
  */
-export async function linkLocalVault(prepared: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>): Promise<LinkStart> {
-  const state: CacheState = { ...freshCache(prepared.data), pendingUploads: [...prepared.uploadIds] };
+export async function linkLocalVault(prepared: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>, marker?: ImportMarker): Promise<LinkStart> {
+  // The marker makes a vault.keyra stranded by a partial link a "complete the move" in
+  // Settings, never a second import that would duplicate every item.
+  const state: CacheState = { ...freshCache(prepared.data), pendingUploads: [...prepared.uploadIds], ...(marker ? { importedFrom: marker } : {}) };
   const kit = await signup(serializeCache(state, prepared.data));
   return { kit, state };
 }
@@ -309,15 +351,27 @@ export async function finishLink(prepared: PreparedVault, state: CacheState, dep
  * Imports a local vault into an existing account whose vault was just pulled (`remote`).
  * Never rejects: a failure is a `partial` result whose state holds the merged vault, so a
  * retry (`finishMove` on it) pushes the same new ids instead of importing a second copy.
+ * With `keepAccount` the device-local settings and fields stay the account's (the vault in
+ * use here), not the leftover vault's.
  */
 export async function joinLocalVault(prepared: PreparedVault, remoteState: CacheState, remote: VaultData, deps: MoveDeps, opts: JoinOptions = {}): Promise<MoveResult> {
-  const data = importIntoAccount(prepared.data, remote);
+  const merged = importIntoAccount(prepared.data, remote);
+  const data: VaultData = opts.keepAccount
+    ? {
+        ...merged,
+        settings: remote.settings,
+        lastAutoBackup: remote.lastAutoBackup,
+        ratesUpdatedAt: remote.ratesUpdatedAt,
+        notified: [...new Set([...remote.notified, ...merged.notified])],
+      }
+    : merged;
+  const original = opts.original ?? remoteState;
   const state: CacheState = { ...remoteState, data, pendingUploads: [...new Set([...remoteState.pendingUploads, ...prepared.uploadIds])], ...(opts.marker ? { importedFrom: opts.marker } : {}) };
   // Nothing reached the server: put the account back exactly as it was before the merge.
   let restoreError: unknown;
   const restore = async () => {
     try {
-      await deps.save(serializeCache(remoteState, remote));
+      await deps.save(serializeCache(original, original.data));
     } catch (e) {
       restoreError = e;
       throw e;
@@ -325,7 +379,7 @@ export async function joinLocalVault(prepared: PreparedVault, remoteState: Cache
   };
   try {
     const res = await finishMove(prepared, state, data, opts.keepAccount ? { ...deps, forget: restore } : deps);
-    if (res.outcome === "failed" && opts.keepAccount) return { ...res, state: remoteState, data: remote, restored: true };
+    if (res.outcome === "failed" && opts.keepAccount) return { ...res, state: original, data: original.data, restored: true };
     return res;
   } catch (e) {
     // Nothing was pushed (a failed run), only the write-back failed: the merged cache is on disk.

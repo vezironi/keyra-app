@@ -2,10 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { HardDrive, LogIn } from "lucide-react";
 import { Button, Field, SecretInput } from "@/components/kit";
 import { api, errorMessage } from "@/lib/api";
-import { emptyVault, migrate } from "@/lib/defaults";
-import { finishMove, joinLocalVault, type ImportMarker, legacyAttachmentIds, prepareLocalVault, type MoveDeps, type MoveResult, type PreparedVault } from "@/lib/account/link";
-import { applyRemovals, rebase, sync as runEngine, type CacheState, type Transport } from "@/lib/sync/engine";
-import { freshCache, serializeCache } from "@/lib/sync/cache";
+import { migrate } from "@/lib/defaults";
+import { finishMove, joinLocalVault, type ImportMarker, legacyAttachmentIds, prepareLocalVault, pullAccount, type MoveDeps, type MoveResult, type PreparedVault } from "@/lib/account/link";
+import { applyRemovals, sync as runEngine, type CacheState, type Transport } from "@/lib/sync/engine";
 import { normalizeIds } from "@/lib/sync/records";
 import { createTransport } from "@/lib/sync/transport";
 import type { VaultData } from "@/lib/types";
@@ -42,24 +41,36 @@ export function moveDeps(onPulled?: (n: number) => void, keepAccount = false): M
   };
 }
 
-/** Pulls the account into a fresh cache and persists it. */
-async function pullFresh(onPulled: (n: number) => void) {
+/**
+ * Pulls the account on top of this device's account cache (`pullAccount`: an existing cache
+ * is kept and synced, never replaced) and persists it when the run had no error.
+ * `account_unlock` with the account password returns the cache JSON (the session stays open).
+ */
+async function pullExisting(accountPassword: string, onPulled: (n: number) => void) {
   const tr = countingTransport(onPulled);
-  const empty = emptyVault();
-  const r = await runEngine(freshCache(empty), empty, tr);
-  const rb = rebase(r, empty);
-  await api.account.save(serializeCache(rb.state, rb.data));
-  await applyRemovals(tr, rb.removeLocal);
-  return { state: rb.state, data: rb.data, error: r.report.error };
+  return pullAccount({
+    load: () => api.account.unlock(accountPassword),
+    sync: (state, data) => runEngine(state, data, tr),
+    save: (cache) => api.account.save(cache),
+    removeLocal: (ids) => applyRemovals(tr, ids),
+  });
+}
+
+/** The marker of the `vault.keyra` being moved (its size and time right now). */
+export async function importMarker(prepared: PreparedVault): Promise<ImportMarker> {
+  const s = await api.status().catch(() => null);
+  return { vaultModifiedMs: s?.modifiedMs ?? null, vaultSize: s?.size ?? null, at: new Date().toISOString(), retireIds: prepared.retireIds, skipped: prepared.skipped.length };
 }
 
 /**
  * First pull after signing in: progress (records received) until the run settles. On an
- * error the user can retry or continue with what arrived (the app keeps syncing).
+ * error the user can retry or continue with what this device has (the app keeps syncing;
+ * with nothing pulled yet the vault is covered until the first sync brings it).
  */
-export function FirstPull({ onDone }: { onDone: (state: CacheState) => void }) {
+export function FirstPull({ accountPassword, onDone }: { accountPassword: string; onDone: (state: CacheState, downloading?: boolean) => void }) {
   const [count, setCount] = useState(0);
-  const [failed, setFailed] = useState<{ error: string; state: CacheState } | null>(null);
+  /** `state` is missing when the cache could not even be read (nothing to continue with). */
+  const [failed, setFailed] = useState<{ error: string; state?: CacheState } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const started = useRef(-1);
 
@@ -67,19 +78,21 @@ export function FirstPull({ onDone }: { onDone: (state: CacheState) => void }) {
     if (started.current === attempt) return;
     started.current = attempt;
     setFailed(null);
-    pullFresh(setCount)
+    pullExisting(accountPassword, setCount)
       .then(({ state, error }) => (error ? setFailed({ error, state }) : onDone(state)))
-      .catch((e) => setFailed({ error: typeof e === "string" ? e : "unknown", state: freshCache() }));
-  }, [attempt, onDone]);
+      .catch((e) => setFailed({ error: typeof e === "string" ? e : "unknown" }));
+  }, [attempt, onDone, accountPassword]);
 
   if (!failed) return <Busy title={t("onboard.pull.title")} detail={count ? t("onboard.pull.count", { count }) : undefined} />;
   return (
     <FlowCard title={t("onboard.pull.title")} onSubmit={() => setAttempt((a) => a + 1)}>
       <p className="text-sm font-medium text-red-600 dark:text-red-400">{t("onboard.pull.failed", { error: errorMessage(failed.error) })}</p>
       <SubmitButton busy={false}>{t("onboard.move.retry")}</SubmitButton>
-      <Button type="button" onClick={() => onDone(failed.state)}>
-        {t("onboard.pull.offline")}
-      </Button>
+      {failed.state && (
+        <Button type="button" onClick={() => onDone(failed.state!, failed.state!.cursor === 0 && Object.keys(failed.state!.synced).length === 0)}>
+          {t("onboard.pull.offline")}
+        </Button>
+      )}
     </FlowCard>
   );
 }
@@ -99,7 +112,8 @@ export function MoveOutcomeView({
   result: MoveResult;
   keepAccount?: boolean;
   onDone: (state: CacheState, note?: string) => void;
-  onRolledBack: () => void;
+  /** `failed`; `state` is the cache now on disk (meaningful when the account was kept). */
+  onRolledBack: (state: CacheState) => void;
 }) {
   const [current, setCurrent] = useState(result);
   const [busy, setBusy] = useState(false);
@@ -128,7 +142,7 @@ export function MoveOutcomeView({
   if (current.outcome === "done") return <Busy title={t("onboard.move.progress")} />;
   if (current.outcome === "failed")
     return (
-      <FlowCard title={current.restored ? t("onboard.move.importFailed") : t("onboard.move.failed")} onSubmit={onRolledBack}>
+      <FlowCard title={current.restored ? t("onboard.move.importFailed") : t("onboard.move.failed")} onSubmit={() => onRolledBack(current.state)}>
         {current.error && <ErrorText error={current.error} />}
         <SubmitButton busy={false}>{t("onboard.continue")}</SubmitButton>
       </FlowCard>
@@ -167,7 +181,7 @@ type JoinStage =
   | { kind: "localPassword" }
   | { kind: "busy"; title: string; count?: number }
   | { kind: "skipped"; prepared: PreparedVault }
-  | { kind: "outcome"; prepared: PreparedVault; result: MoveResult }
+  | { kind: "outcome"; prepared: PreparedVault; result: MoveResult; keep: boolean }
   | { kind: "pull" };
 
 /**
@@ -183,14 +197,17 @@ export function AfterSignIn({
   onDone,
   onRolledBack,
   keepAccount,
+  onCancel,
 }: {
   accountPassword: string;
   localExists: boolean;
   /** A leftover local vault into an account already in use here: a failure never forgets it. */
   keepAccount?: boolean;
+  /** Back out before anything changed (offered on the first choice). */
+  onCancel?: () => void;
   /** The local vault already in memory (link/join started from Settings). */
   local?: VaultData;
-  onDone: (state: CacheState, note?: string) => void;
+  onDone: (state: CacheState, note?: string, downloading?: boolean) => void;
   onRolledBack: () => void;
 }) {
   const [stage, setStage] = useState<JoinStage>(localExists ? { kind: "choose" } : { kind: "pull" });
@@ -204,17 +221,17 @@ export function AfterSignIn({
   const move = async (prepared: PreparedVault) => {
     setStage({ kind: "busy", title: t("onboard.pull.title") });
     try {
-      const pulled = await pullFresh((count) => setStage({ kind: "busy", title: t("onboard.pull.title"), count }));
+      const pulled = await pullExisting(accountPassword, (count) => setStage({ kind: "busy", title: t("onboard.pull.title"), count }));
       if (pulled.error) throw pulled.error;
       setStage({ kind: "busy", title: t("onboard.move.progress") });
-      // A leftover vault into an account in use: remember which file was imported, so a
-      // partial move is completed later instead of importing it a second time.
-      let marker: ImportMarker | undefined;
-      if (keepAccount) {
-        const s = await api.status().catch(() => null);
-        marker = { vaultModifiedMs: s?.modifiedMs ?? null, vaultSize: s?.size ?? null, at: new Date().toISOString(), retireIds: prepared.retireIds, skipped: prepared.skipped.length };
-      }
-      setStage({ kind: "outcome", prepared, result: await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keepAccount), { keepAccount, marker }) });
+      // Remember which file was imported, so a partial move is completed later (Settings)
+      // instead of importing it a second time.
+      const marker = await importMarker(prepared);
+      // A cache this device already had for the account (kept by sign-in or recovery) is in
+      // use too: a failed import writes it back instead of forgetting the account.
+      const keep = !!keepAccount || pulled.original.cursor > 0 || Object.keys(pulled.original.synced).length > 0;
+      const result = await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keep), { keepAccount: keep, marker, original: pulled.original });
+      setStage({ kind: "outcome", prepared, result, keep });
     } catch (e) {
       setError(e);
       setStage({ kind: "choose" });
@@ -269,13 +286,22 @@ export function AfterSignIn({
   };
   switch (stage.kind) {
     case "pull":
-      return <FirstPull onDone={(state) => onDone(state, leftNote)} />;
+      return <FirstPull accountPassword={accountPassword} onDone={(state, downloading) => onDone(state, leftNote, downloading)} />;
     case "busy":
       return <Busy title={stage.title} detail={stage.count ? t("onboard.pull.count", { count: stage.count }) : undefined} />;
     case "skipped":
       return <SkippedList prepared={stage.prepared} onContinue={() => move(stage.prepared)} />;
     case "outcome":
-      return <MoveOutcomeView prepared={stage.prepared} result={stage.result} onDone={onDone} onRolledBack={onRolledBack} keepAccount={keepAccount} />;
+      return (
+        <MoveOutcomeView
+          prepared={stage.prepared}
+          result={stage.result}
+          onDone={onDone}
+          // Restored (not forgotten) outside Settings: continue into the account as it was.
+          onRolledBack={stage.keep && !keepAccount ? (state) => onDone(state) : onRolledBack}
+          keepAccount={stage.keep}
+        />
+      );
     case "localPassword":
       return (
         <FlowCard title={t("onboard.join.localPassword")} description={t("onboard.join.localPasswordDesc")} onBack={() => setStage({ kind: "choose" })} onSubmit={unlockLocal}>
@@ -290,7 +316,7 @@ export function AfterSignIn({
       );
     case "choose":
       return (
-        <FlowCard title={t("onboard.join.title")} description={t("onboard.join.desc")}>
+        <FlowCard title={t("onboard.join.title")} description={t("onboard.join.desc")} onBack={busy || !onCancel ? undefined : onCancel}>
           <ChoiceButton icon={LogIn} title={t("onboard.join.import")} description={t("onboard.join.importDesc")} onClick={chooseImport} disabled={busy} />
           <ChoiceButton icon={HardDrive} title={t("onboard.join.leave")} description={t("onboard.join.leaveDesc")} onClick={leave} disabled={busy} />
           <ErrorText error={error} />
