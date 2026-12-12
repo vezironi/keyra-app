@@ -68,6 +68,7 @@ export function split(data: VaultData, prev: Map<string, string> = new Map()): M
   const out = new Map<string, PlainRecord>();
   const put = (kind: RecordKind, id: string, value: unknown) => {
     checkId(id);
+    if (kind === "item" && out.has(`item:${id}`)) throw new Error("duplicate_record_id");
     out.set(`${kind}:${id}`, { kind, id, plain: canonicalJson(value) });
   };
   for (const i of data.items) put("item", i.id, i);

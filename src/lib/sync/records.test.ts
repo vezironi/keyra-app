@@ -73,6 +73,11 @@ describe("split / join", () => {
     expect(() => split(demoVault())).toThrow("invalid_record_id");
   });
 
+  it("throws duplicate_record_id when an id is in both items and trash", () => {
+    const v = fresh();
+    expect(() => split({ ...v, trash: [{ ...v.items[0], deletedAt: "2026-01-01T00:00:00.000Z" }] })).toThrow("duplicate_record_id");
+  });
+
   it("keys records as kind:id and uses the fixed prefs id", () => {
     const records = split(fresh());
     expect(records.has(`prefs:${PREFS_ID}`)).toBe(true);

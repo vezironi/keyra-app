@@ -1,6 +1,6 @@
 import type { CardItem, CustomField, IdentityItem, LoginItem, NoteItem, VaultData, VaultItem } from "./types";
 import { newItem } from "./defaults";
-import { uid } from "./format";
+import { nowIso, uid } from "./format";
 
 /**
  * Reads exports from other password managers: Bitwarden (unencrypted JSON or CSV),
@@ -35,7 +35,7 @@ export function mergeImport(data: VaultData, parsed: ParsedImport): { data: Vaul
     if (!name) return null;
     const found = folders.find((f) => f.name.toLowerCase() === name.toLowerCase());
     if (found) return found.id;
-    const created = { id: uid(), name };
+    const created = { id: uid(), name, updatedAt: nowIso() };
     folders.push(created);
     return created.id;
   };
