@@ -20,6 +20,12 @@ use url::{Host, Url};
 use zeroize::Zeroizing;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+/// Connecting to any host (the API or an attachment storage target).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Per-request total for attachment transfers (up to 50 MB), instead of [`TIMEOUT`].
+pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Largest error body read from a raw (attachment) response.
+const MAX_ERROR_BODY: usize = 64 * 1024;
 /// Refresh the access token when fewer than this many seconds remain.
 const REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// Cap for a server-supplied `expiresIn`.
@@ -72,8 +78,9 @@ impl Tokens {
     }
 }
 
-/// The one `reqwest::Client` (rustls, 30 s timeout, no redirects: the API never
-/// redirects except attachment downloads, which are followed explicitly without the token).
+/// The one `reqwest::Client` (rustls, 15 s connect / 30 s total timeout, no redirects:
+/// the API never redirects except attachment downloads, which are followed explicitly
+/// without the token). Attachment transfers override the total per request.
 pub(crate) fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
@@ -83,6 +90,7 @@ pub(crate) fn http() -> reqwest::Client {
             reqwest::Client::builder()
                 .tls_backend_rustls()
                 .timeout(TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .expect("HTTP client")
@@ -125,7 +133,7 @@ pub(crate) struct Client<'a> {
 }
 
 /// Snake-case server codes only; anything else is replaced so no body leaks into errors.
-fn api_error(status: u16, body: &str) -> String {
+pub(crate) fn api_error(status: u16, body: &str) -> String {
     if status == 429 {
         return "api:rate_limited".into();
     }
@@ -156,6 +164,28 @@ impl<'a> Client<'a> {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", server_text(&self.base), path)
+    }
+
+    /// The absolute URL of an API `path`, for raw requests.
+    pub(crate) fn endpoint(&self, path: &str) -> String {
+        self.url(path)
+    }
+
+    /// The shared `reqwest::Client`, for raw (attachment transfer) requests.
+    pub(crate) fn raw(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Whether `url` has the API's origin (scheme, host and port): only such a URL may
+    /// receive the Keyra bearer token.
+    pub(crate) fn same_origin(&self, url: &Url) -> bool {
+        url.origin() == self.base.origin()
+    }
+
+    /// A usable access token for a raw request; `stale` is one the server just refused
+    /// (see [`Client::token`]).
+    pub(crate) async fn access_token(&self, stale: Option<&str>) -> Result<String, String> {
+        self.token(stale).await
     }
 
     /// One request; `Err` for a network failure or a non-2xx status (with that status).
@@ -251,22 +281,69 @@ impl<'a> Client<'a> {
     }
 }
 
+/// The stable error string of a non-2xx raw response (body read up to 64 KB).
+pub(crate) async fn error_of(mut res: reqwest::Response) -> String {
+    let status = res.status().as_u16();
+    let mut raw = Vec::new();
+    while let Ok(Some(chunk)) = res.chunk().await {
+        if raw.len() + chunk.len() > MAX_ERROR_BODY {
+            break;
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    api_error(status, &String::from_utf8_lossy(&raw))
+}
+
 #[cfg(test)]
 pub(crate) mod mock {
     //! A tiny HTTP server on 127.0.0.1:0 answering from a closure, recording every request.
 
     use std::sync::{Arc, Mutex};
     use std::thread;
+    use std::time::Instant;
+
+    use zeroize::Zeroizing;
+
+    use super::TokenStore;
 
     #[derive(Clone, Debug)]
     pub(crate) struct Seen {
         pub method: String,
         pub path: String,
         pub bearer: Option<String>,
+        /// The body as text (lossy for binary bodies).
         pub body: String,
+        pub bytes: Vec<u8>,
+        /// Header names lowercased.
+        pub headers: Vec<(String, String)>,
     }
 
-    pub(crate) type Handler = dyn Fn(&Seen) -> (u16, String) + Send + Sync;
+    impl Seen {
+        pub(crate) fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// A full answer: status, raw body and extra headers.
+    pub(crate) struct Reply {
+        pub status: u16,
+        pub body: Vec<u8>,
+        pub headers: Vec<(String, String)>,
+    }
+
+    impl Reply {
+        pub(crate) fn json(status: u16, text: impl Into<String>) -> Reply {
+            Reply { status, body: text.into().into_bytes(), headers: vec![("content-type".into(), "application/json".into())] }
+        }
+        pub(crate) fn bytes(status: u16, body: Vec<u8>) -> Reply {
+            Reply { status, body, headers: vec![("content-type".into(), "application/octet-stream".into())] }
+        }
+        pub(crate) fn redirect(location: &str) -> Reply {
+            Reply { status: 302, body: Vec::new(), headers: vec![("location".into(), location.into())] }
+        }
+    }
+
+    pub(crate) type Handler = dyn Fn(&Seen) -> Reply + Send + Sync;
 
     pub(crate) struct Mock {
         pub base: String,
@@ -276,6 +353,13 @@ pub(crate) mod mock {
 
     impl Mock {
         pub(crate) fn start(handler: impl Fn(&Seen) -> (u16, String) + Send + Sync + 'static) -> Mock {
+            Mock::start_full(move |s| {
+                let (status, text) = handler(s);
+                Reply::json(status, text)
+            })
+        }
+
+        pub(crate) fn start_full(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Mock {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
             let base = format!("http://127.0.0.1:{}", server.server_addr().to_ip().unwrap().port());
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -283,21 +367,26 @@ pub(crate) mod mock {
             let (srv, log) = (server.clone(), seen.clone());
             thread::spawn(move || {
                 for mut req in srv.incoming_requests() {
-                    let mut body = String::new();
-                    let _ = req.as_reader().read_to_string(&mut body);
-                    let bearer = req
-                        .headers()
+                    let mut bytes = Vec::new();
+                    let _ = req.as_reader().read_to_end(&mut bytes);
+                    let headers: Vec<(String, String)> =
+                        req.headers().iter().map(|h| (h.field.as_str().as_str().to_ascii_lowercase(), h.value.as_str().to_string())).collect();
+                    let bearer = headers
                         .iter()
-                        .find(|h| h.field.equiv("authorization"))
-                        .and_then(|h| h.value.as_str().strip_prefix("Bearer ").map(str::to_string));
-                    let s = Seen { method: req.method().as_str().to_string(), path: req.url().to_string(), bearer, body };
+                        .find(|(n, _)| n == "authorization")
+                        .and_then(|(_, v)| v.strip_prefix("Bearer ").map(str::to_string));
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    let s = Seen { method: req.method().as_str().to_string(), path: req.url().to_string(), bearer, body, bytes, headers };
                     log.lock().unwrap().push(s.clone());
                     let handler = handler.clone();
                     // One thread per request so concurrent client calls really overlap.
                     thread::spawn(move || {
-                        let (status, text) = handler(&s);
-                        let header = tiny_http::Header::from_bytes("content-type", "application/json").unwrap();
-                        let _ = req.respond(tiny_http::Response::from_string(text).with_status_code(status).with_header(header));
+                        let reply = handler(&s);
+                        let mut res = tiny_http::Response::from_data(reply.body).with_status_code(reply.status);
+                        for (n, v) in &reply.headers {
+                            res.add_header(tiny_http::Header::from_bytes(n.as_bytes(), v.as_bytes()).unwrap());
+                        }
+                        let _ = req.respond(res);
                     });
                 }
             });
@@ -314,32 +403,26 @@ pub(crate) mod mock {
             self.server.unblock();
         }
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::mock::Mock;
-    use super::*;
-    use std::sync::Mutex;
-
+    /// Tokens in memory, for client tests.
     #[derive(Default)]
-    struct MemTokens {
-        access: Mutex<Option<(String, Instant)>>,
-        refresh: Mutex<Option<String>>,
-        session: Mutex<Option<String>>,
+    pub(crate) struct MemTokens {
+        pub access: Mutex<Option<(String, Instant)>>,
+        pub refresh: Mutex<Option<String>>,
+        pub session: Mutex<Option<String>>,
     }
 
     impl MemTokens {
-        fn new(access: &str, valid_for: Duration, refresh: &str) -> Self {
+        pub(crate) fn new(access: &str, valid_for: std::time::Duration, refresh: &str) -> Self {
             let t = MemTokens::default();
             *t.access.lock().unwrap() = Some((access.into(), Instant::now() + valid_for));
             *t.refresh.lock().unwrap() = Some(refresh.into());
             t
         }
-        fn access_token(&self) -> Option<String> {
+        pub(crate) fn access_token(&self) -> Option<String> {
             self.access.lock().unwrap().as_ref().map(|(t, _)| t.clone())
         }
-        fn refresh_value(&self) -> Option<String> {
+        pub(crate) fn refresh_value(&self) -> Option<String> {
             self.refresh.lock().unwrap().clone()
         }
     }
@@ -364,6 +447,12 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mock::{MemTokens, Mock};
+    use super::*;
 
     fn tokens_json(n: u32) -> String {
         format!(r#"{{"accessToken":"at{n}","refreshToken":"rt{n}","expiresIn":900,"sessionId":"sess"}}"#)

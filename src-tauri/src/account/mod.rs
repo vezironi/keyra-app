@@ -3,4 +3,6 @@
 pub mod cache;
 pub mod commands;
 pub mod crypto;
+pub mod files;
+pub mod records;
 pub(crate) mod http;

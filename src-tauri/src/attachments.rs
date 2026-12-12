@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::vault::{self, VaultState};
 
-const DIR: &str = "attachments";
+pub(crate) const DIR: &str = "attachments";
 const EXT: &str = "bin";
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 
@@ -31,7 +31,7 @@ pub struct AttachmentMeta {
     size: u64,
 }
 
-fn dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn dir(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = vault::data_dir(app)?.join(DIR);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
@@ -52,7 +52,7 @@ fn aad(id: &str) -> Vec<u8> {
     format!("keyra-attachment-v1:{id}").into_bytes()
 }
 
-fn seal(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn seal(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
@@ -62,7 +62,7 @@ fn seal(key: &[u8; 32], id: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
     Ok([nonce.as_slice(), &ct].concat())
 }
 
-fn unseal(key: &[u8; 32], id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) fn unseal(key: &[u8; 32], id: &str, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     if blob.len() < 24 {
         return Err("attachment_corrupt".into());
     }

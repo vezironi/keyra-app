@@ -94,9 +94,9 @@ pub struct TotpSetup {
 
 /// Tokens of the open account session: access token in memory, refresh token sealed
 /// in `account.keyra`.
-struct SessionTokens<'a> {
-    app: &'a AppHandle,
-    state: &'a VaultState,
+pub(crate) struct SessionTokens<'a> {
+    pub(crate) app: &'a AppHandle,
+    pub(crate) state: &'a VaultState,
 }
 
 impl TokenStore for SessionTokens<'_> {
@@ -126,7 +126,7 @@ fn anon(server: &str) -> Result<(Client<'static>, String), String> {
 }
 
 /// A client for the open account session; the server comes from the session only.
-fn authed<'a>(state: &VaultState, net: &'a AccountNet, tokens: &'a dyn TokenStore) -> Result<Client<'a>, String> {
+pub(crate) fn authed<'a>(state: &VaultState, net: &'a AccountNet, tokens: &'a dyn TokenStore) -> Result<Client<'a>, String> {
     let url = http::parse_server(&cache::server(state)?)?;
     Ok(Client::authed(url, http::http(), tokens, &net.refresh))
 }
@@ -718,10 +718,24 @@ pub async fn account_delete_request(server: String, email: String, code: String)
     client.call(Method::POST, "/v1/recovery/delete-request", Some(body), false).await.map(drop)
 }
 
-/// Writes an account backup to `path` (see `cache::export`).
+/// Writes an account backup to `path` (see `cache::export`). `ids` are the attachments
+/// the vault references: those not on this device are downloaded first (best effort);
+/// the ones that could not be fetched (and so are not in the backup) are returned.
 #[tauri::command]
-pub async fn account_export(app: AppHandle, state: State<'_, VaultState>, path: String) -> Result<(), String> {
-    cache::export(&app, &state, std::path::Path::new(&path))
+pub async fn account_export(
+    app: AppHandle,
+    state: State<'_, VaultState>,
+    net: State<'_, AccountNet>,
+    path: String,
+    ids: Vec<String>,
+) -> Result<super::files::ExportResult, String> {
+    let missing = {
+        let tokens = SessionTokens { app: &app, state: &state };
+        let client = authed(&state, &net, &tokens)?;
+        super::files::fetch_missing(&client, &super::files::store_dir(&app)?, &ids).await
+    };
+    cache::export(&app, &state, std::path::Path::new(&path))?;
+    Ok(super::files::ExportResult { missing })
 }
 
 #[cfg(test)]

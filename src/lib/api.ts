@@ -89,6 +89,57 @@ export interface AttachmentMeta {
   size: number;
 }
 
+/** The five record types of the sync protocol (PROTOCOL.md section 5). */
+export type RecordKind = "item" | "folder" | "collection" | "subscription" | "prefs";
+
+/** A record to seal for a push; `plain` is its plaintext JSON. At most 1000 per call. */
+export interface RecordToSeal {
+  kind: RecordKind;
+  id: string;
+  plain: string;
+}
+
+/** Standard base64; sealed under the vault key with AAD `keyra-rec-v1|<kind>|<id>`. */
+export interface SealedRecord {
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface RecordToOpen extends SealedRecord {
+  kind: RecordKind;
+  id: string;
+}
+
+/** One slot per input record; a record that does not open does not fail the batch. */
+export type OpenedRecord = { plain: string } | { error: "decrypt_failed" };
+
+/** An account-mode attachment just encrypted into `attachments-account/`; keep `fileKey` in the item's entry. */
+export interface AccountAttachmentMeta extends AttachmentMeta {
+  fileKey: string;
+}
+
+/** An entry of `GET /v1/attachments`. */
+export interface RemoteAttachment {
+  id: string;
+  /** Encrypted bytes. */
+  size: number;
+  status: "pending" | "complete";
+  /** ISO time. */
+  createdAt: string;
+}
+
+/** A legacy attachment re-encrypted for an account (`attachmentsConvertLegacy`). */
+export interface ConvertedAttachment {
+  legacyId: string;
+  id: string;
+  fileKey: string;
+}
+
+/** `account.exportTo`: referenced attachments that could not be fetched and are not in the backup. */
+export interface AccountExportResult {
+  missing: string[];
+}
+
 export interface ShellConfig {
   closeToTray: boolean;
   shortcut: string;
@@ -280,6 +331,21 @@ const mockServer = {
   },
 };
 
+/** Browser dev mock only: reversible "sealing" (base64 of UTF-8), never used in the app. */
+function mockSeal(text: string): string {
+  let bin = "";
+  for (const b of new TextEncoder().encode(text)) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+function mockOpen(b64: string): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)));
+  } catch {
+    return null;
+  }
+}
+
 export const api = {
   status: (): Promise<VaultStatus> => (isTauri ? invoke("vault_status") : Promise.resolve(mock.status())),
 
@@ -365,6 +431,15 @@ export const api = {
 
   attachmentDelete: async (id: string): Promise<void> => {
     if (isTauri) return invoke("attachment_delete", { id });
+  },
+
+  /**
+   * Local mode: re-encrypts legacy attachments into the account store under the hyphenated
+   * id and a new `fileKey` (legacy files stay). Missing or unreadable ones are left out.
+   */
+  attachmentsConvertLegacy: async (ids: string[]): Promise<ConvertedAttachment[]> => {
+    if (isTauri) return invoke("attachments_convert_legacy", { ids });
+    throw "desktop_only";
   },
 
   /** Tray, close-to-tray and global shortcut preferences. */
@@ -595,10 +670,66 @@ export const api = {
       if (!mockServer.spendCode(mockServer.email(email), "recovery", code)) throw "api:invalid_code";
     },
 
-    /** Writes an account backup (opens later as a local vault via `importFrom`). */
-    exportTo: async (path: string): Promise<void> => {
-      if (isTauri) return invoke("account_export", { path });
+    /**
+     * Writes an account backup (opens later as a local vault via `importFrom`). `ids` are the
+     * attachment ids the vault references; ones not on this device are downloaded first.
+     */
+    exportTo: async (path: string, ids: string[]): Promise<AccountExportResult> => {
+      if (isTauri) return invoke("account_export", { path, ids });
       throw "desktop_only";
+    },
+
+    /** Seals records under the vault key (`invalid_id`, `invalid_kind`, `batch_too_large`). */
+    sealRecords: async (records: RecordToSeal[]): Promise<SealedRecord[]> => {
+      if (isTauri) return invoke("account_seal_records", { records });
+      if (!mockAccount.unlocked) throw "vault_locked";
+      return records.map((r) => ({ nonce: "", ciphertext: mockSeal(`${r.kind}|${r.id}|${r.plain}`) }));
+    },
+
+    /** Opens pulled records, one result per input. */
+    openRecords: async (records: RecordToOpen[]): Promise<OpenedRecord[]> => {
+      if (isTauri) return invoke("account_open_records", { records });
+      if (!mockAccount.unlocked) throw "vault_locked";
+      return records.map((r) => {
+        const prefix = `${r.kind}|${r.id}|`;
+        const text = mockOpen(r.ciphertext);
+        return text?.startsWith(prefix) ? { plain: text.slice(prefix.length) } : { error: "decrypt_failed" as const };
+      });
+    },
+
+    /** Encrypts the file at `path` into the account attachment store (new id and `fileKey`). */
+    attachmentAdd: async (path: string): Promise<AccountAttachmentMeta> => {
+      if (isTauri) return invoke("account_attachment_add", { path });
+      throw "desktop_only";
+    },
+
+    /** Decrypts an attachment to `path`, downloading it first if it is not on this device. */
+    attachmentSave: async (id: string, fileKey: string, path: string): Promise<void> => {
+      if (isTauri) return invoke("account_attachment_save", { id, fileKey, path });
+      throw "desktop_only";
+    },
+
+    /** Uploads a stored attachment (reserve, upload, complete). */
+    attachmentUpload: async (id: string): Promise<void> => {
+      if (isTauri) return invoke("account_attachment_upload", { id });
+      throw "desktop_only";
+    },
+
+    /** Downloads an attachment into the account store. */
+    attachmentDownload: async (id: string): Promise<void> => {
+      if (isTauri) return invoke("account_attachment_download", { id });
+      throw "desktop_only";
+    },
+
+    /** Deletes the local copy; with `remote` also the server copy (a missing one is fine). */
+    attachmentRemove: async (id: string, remote: boolean): Promise<void> => {
+      if (isTauri) return invoke("account_attachment_remove", { id, remote });
+    },
+
+    /** The account's attachments on the server. */
+    attachmentList: async (): Promise<RemoteAttachment[]> => {
+      if (isTauri) return invoke("account_attachment_list");
+      return mockServer.request("GET", "/v1/attachments", undefined) as RemoteAttachment[];
     },
   },
 };
