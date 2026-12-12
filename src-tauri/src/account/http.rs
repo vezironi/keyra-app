@@ -630,6 +630,20 @@ mod tests {
     }
 
     #[test]
+    fn origins_compare_scheme_host_and_port() {
+        let tokens = MemTokens::default();
+        let lock = tokio::sync::Mutex::new(());
+        let client = Client::authed(parse_server("https://api.keyra.app").unwrap(), http(), &tokens, &lock);
+        let same = |u: &str| client.same_origin(&Url::parse(u).unwrap());
+        assert!(same("https://api.keyra.app/v1/attachments/x/content"));
+        assert!(same("https://API.KEYRA.APP:443/v1/x"), "case and the default port do not matter");
+        assert!(!same("https://api.keyra.app:8443/v1/x"));
+        assert!(!same("http://api.keyra.app/v1/x"));
+        assert!(!same("https://blob.vercel-storage.com/x"));
+        assert!(!same("https://api.keyra.app.evil.example/x"));
+    }
+
+    #[test]
     fn server_addresses() {
         let ok = |s: &str| parse_server(s).map(|u| server_text(&u));
         assert_eq!(ok("https://api.keyra.app/").unwrap(), "https://api.keyra.app");

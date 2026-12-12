@@ -322,6 +322,8 @@ pub(crate) fn create(
     write(app, &file)?;
     crate::hello::forget(app);
     *guard = Some(session);
+    drop(guard);
+    sweep_attachment_temps(app);
     Ok(())
 }
 
@@ -374,6 +376,13 @@ pub(crate) fn export(app: &AppHandle, state: &VaultState, path: &Path) -> Result
     vault::write_json_atomic(path, &backup).map_err(|e| e.replace("write_failed", "backup_failed"))
 }
 
+/// Drops temp files a crash left in the account attachment store (see `files::sweep_temp`).
+fn sweep_attachment_temps(app: &AppHandle) {
+    if let Ok(dir) = vault::data_dir(app) {
+        crate::account::files::sweep_temp(&dir.join(ATTACHMENT_DIR));
+    }
+}
+
 /// Read-modify-write of the account file under the session lock.
 fn update(app: &AppHandle, state: &VaultState, f: impl FnOnce(&mut AccountFile, &[u8; 32]) -> Result<(), String>) -> Result<(), String> {
     let guard = state.0.lock().unwrap();
@@ -421,6 +430,7 @@ pub(crate) fn unlock_with_vault_key(app: &AppHandle, state: &VaultState, vault_k
     let cache = open_cache(&file, &cache_key(&vault_key)).map_err(|_| "wrong_password".to_string())?;
     let session = account_session(&file, vault_key)?;
     *state.0.lock().unwrap() = Some(session);
+    sweep_attachment_temps(app);
     Ok(cache.to_string())
 }
 
@@ -477,6 +487,7 @@ pub async fn account_unlock(app: AppHandle, state: State<'_, VaultState>, passwo
     let session = account_session(&file, vault_key)?;
     let cache = open_cache(&file, &session.key)?;
     *state.0.lock().unwrap() = Some(session);
+    sweep_attachment_temps(&app);
     Ok(cache.to_string())
 }
 

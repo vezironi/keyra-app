@@ -70,6 +70,21 @@ pub struct ConvertedAttachment {
     file_key: Zeroizing<String>,
 }
 
+/// A legacy attachment that was not converted, and why (`attachment_missing`,
+/// `attachment_corrupt`, `file_too_large`, `write_failed:..`).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedLegacy {
+    legacy_id: String,
+    reason: String,
+}
+
+#[derive(Serialize)]
+pub struct LegacyConversion {
+    converted: Vec<ConvertedAttachment>,
+    skipped: Vec<SkippedLegacy>,
+}
+
 /// An entry of `GET /v1/attachments`.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -169,6 +184,64 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     commit(out, &tmp, path)
 }
 
+/// Writes `bytes` to `path` only if nothing is there yet (temp file + hard link, so a
+/// complete file appears at once and an existing one is never replaced).
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = temp_beside(path);
+    let written = (|| {
+        let mut out = fs::File::create_new(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+        drop(out);
+        match fs::hard_link(&tmp, path) {
+            // A file system without hard links: fall back to a checked rename.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+                if path.exists() {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                fs::rename(&tmp, path)
+            }
+            other => other,
+        }
+    })();
+    let _ = fs::remove_file(&tmp);
+    written
+}
+
+/// Stores a new attachment under a fresh random id: `seal(id)` gives its wire bytes.
+/// An id that already exists (vanishingly rare) is never overwritten; another is drawn.
+fn store_new(dir: &Path, seal: impl Fn(&str) -> Result<Vec<u8>, String>) -> Result<String, String> {
+    for _ in 0..4 {
+        let id = new_id();
+        let blob = seal(&id)?;
+        match write_new(&file_in(dir, &id)?, &blob) {
+            Ok(()) => return Ok(id),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("write_failed:{e}")),
+        }
+    }
+    Err("write_failed:id collision".into())
+}
+
+/// Removes `*.tmp` files older than an hour from `dir` (left by a crash mid-transfer).
+/// Younger ones may belong to a transfer that is still running.
+pub(crate) fn sweep_temp(dir: &Path) {
+    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > MAX_AGE);
+        if stale && path.extension().is_some_and(|e| e == "tmp") && path.is_file() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// Seals the file at `source` under a new id and `fileKey` into `dir`.
 pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<AddedAttachment, String> {
     let meta = fs::metadata(source).map_err(|e| format!("read_failed:{e}"))?;
@@ -180,12 +253,10 @@ pub(crate) fn add_file(dir: &Path, source: &Path) -> Result<AddedAttachment, Str
     if plain.len() as u64 > MAX_PLAIN {
         return Err("file_too_large".into());
     }
-    let (id, key) = (new_id(), new_file_key());
-    let blob = crypto::seal_file(&key, &id, &plain)?;
-    drop(plain);
-    write_atomic(&file_in(dir, &id)?, &blob)?;
+    let key = new_file_key();
+    let id = store_new(dir, |id| crypto::seal_file(&key, id, &plain))?;
     let name = source.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_string();
-    Ok(AddedAttachment { id, name, size: blob.len() as u64 - OVERHEAD, file_key: encode_key(&key) })
+    Ok(AddedAttachment { id, name, size: plain.len() as u64, file_key: encode_key(&key) })
 }
 
 /// Opens the stored attachment `id` with `file_key` and writes the plaintext to `dest`.
@@ -199,26 +270,37 @@ pub(crate) fn save_file(dir: &Path, id: &str, file_key: &str, dest: &Path) -> Re
 }
 
 /// See `attachments_convert_legacy`. One attachment is in memory at a time.
-pub(crate) fn convert_legacy(legacy_dir: &Path, dir: &Path, local_key: &[u8; 32], ids: &[String]) -> Result<Vec<ConvertedAttachment>, String> {
-    let mut todo: Vec<(&str, String)> = Vec::new();
+pub(crate) fn convert_legacy(legacy_dir: &Path, dir: &Path, local_key: &[u8; 32], ids: &[String]) -> Result<LegacyConversion, String> {
+    let mut todo: Vec<&str> = Vec::new();
     for legacy in ids {
-        let id = crypto::hyphenate_legacy_id(legacy).ok_or_else(|| "invalid_id".to_string())?;
-        if !todo.iter().any(|(l, _)| *l == legacy.as_str()) {
-            todo.push((legacy, id));
+        crypto::hyphenate_legacy_id(legacy).ok_or_else(|| "invalid_id".to_string())?;
+        if !todo.contains(&legacy.as_str()) {
+            todo.push(legacy);
         }
     }
-    let mut out = Vec::new();
-    for (legacy, id) in todo {
-        let Ok(blob) = fs::read(legacy_dir.join(format!("{legacy}.bin"))) else { continue };
-        let Ok(plain) = crate::attachments::unseal(local_key, legacy, &blob) else { continue };
-        drop(blob);
-        let key = new_file_key();
-        let sealed = crypto::seal_file(&key, &id, &plain)?;
-        drop(plain);
-        write_atomic(&file_in(dir, &id)?, &sealed)?;
-        out.push(ConvertedAttachment { legacy_id: legacy.to_string(), id, file_key: encode_key(&key) });
+    let mut out = LegacyConversion { converted: Vec::new(), skipped: Vec::new() };
+    for legacy in todo {
+        match convert_one(legacy_dir, dir, local_key, legacy) {
+            Ok(c) => out.converted.push(c),
+            Err(reason) => out.skipped.push(SkippedLegacy { legacy_id: legacy.to_string(), reason }),
+        }
     }
     Ok(out)
+}
+
+fn convert_one(legacy_dir: &Path, dir: &Path, local_key: &[u8; 32], legacy: &str) -> Result<ConvertedAttachment, String> {
+    let path = legacy_dir.join(format!("{legacy}.bin"));
+    let size = fs::metadata(&path).map_err(|_| "attachment_missing".to_string())?.len();
+    // Legacy files have the same 40-byte overhead, so this is the upload cap.
+    if size > MAX_WIRE {
+        return Err("file_too_large".into());
+    }
+    let blob = fs::read(&path).map_err(|_| "attachment_missing".to_string())?;
+    let plain = crate::attachments::unseal(local_key, legacy, &blob).map_err(|_| "attachment_corrupt".to_string())?;
+    drop(blob);
+    let key = new_file_key();
+    let id = store_new(dir, |id| crypto::seal_file(&key, id, &plain))?;
+    Ok(ConvertedAttachment { legacy_id: legacy.to_string(), id, file_key: encode_key(&key) })
 }
 
 fn remove_local(dir: &Path, id: &str) -> Result<(), String> {
@@ -280,6 +362,11 @@ async fn send_authed(client: &Client<'_>, build: impl Fn(&str) -> Result<Request
     Ok(res)
 }
 
+fn hop_by_hop(name: &HeaderName) -> bool {
+    const HOP: [&str; 6] = ["transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer"];
+    HOP.contains(&name.as_str()) || name.as_str().starts_with("proxy-")
+}
+
 /// `POST /v1/attachments { id, size }` -> the upload target.
 async fn reserve(client: &Client<'_>, id: &str, size: u64) -> Result<Target, String> {
     let v = client.call(Method::POST, "/v1/attachments", Some(json!({ "id": id, "size": size })), true).await?;
@@ -293,8 +380,9 @@ async fn reserve(client: &Client<'_>, id: &str, size: u64) -> Result<Target, Str
         for (name, value) in map.as_object().ok_or_else(bad_response)? {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| bad_response())?;
             let value = HeaderValue::from_str(value.as_str().ok_or_else(bad_response)?).map_err(|_| bad_response())?;
-            // The body length is set from the file; the host from the URL.
-            if name != CONTENT_LENGTH && name != reqwest::header::HOST {
+            // The body length is set from the file, the host from the URL; hop-by-hop
+            // headers belong to a connection, not to this request.
+            if name != CONTENT_LENGTH && name != reqwest::header::HOST && !hop_by_hop(&name) {
                 headers.push((name, value));
             }
         }
@@ -536,10 +624,13 @@ pub async fn account_attachment_list(app: AppHandle, state: State<'_, VaultState
 }
 
 /// Local mode only: re-encrypts legacy attachments (vault key, 32-hex id) into the
-/// account store under the hyphenated id and a new `fileKey`. Legacy files are kept.
-/// Entries whose legacy file is missing or does not open are left out of the result.
+/// account store, each under a fresh random id and a new `fileKey`; an existing file is
+/// never overwritten. Legacy files are kept. Each run yields new ids; callers must use
+/// the ids/keys from the latest successful run; earlier uploads become orphans cleaned
+/// by reconcile. Entries that could not be converted (missing, not opening, over the
+/// 50 MB upload cap, a failed write) are listed in `skipped`; the rest still convert.
 #[tauri::command]
-pub async fn attachments_convert_legacy(app: AppHandle, state: State<'_, VaultState>, ids: Vec<String>) -> Result<Vec<ConvertedAttachment>, String> {
+pub async fn attachments_convert_legacy(app: AppHandle, state: State<'_, VaultState>, ids: Vec<String>) -> Result<LegacyConversion, String> {
     let key = vault::local_key(&state)?;
     let (legacy_dir, dir) = (crate::attachments::dir(&app)?, store_dir(&app)?);
     tauri::async_runtime::spawn_blocking(move || convert_legacy(&legacy_dir, &dir, &key, &ids))
@@ -641,26 +732,94 @@ mod tests {
     }
 
     #[test]
-    fn legacy_attachments_convert_and_stay() {
+    fn legacy_attachments_convert_to_fresh_ids_and_stay() {
         let (legacy, dir) = (temp("legacy"), temp("legacy-new"));
         let local = [7u8; 32];
         let (a, gone, foreign) = ("0123456789abcdef0123456789abcdef", "ffffffffffffffffffffffffffffffff", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         fs::write(legacy.join(format!("{a}.bin")), crate::attachments::seal(&local, a, b"old file").unwrap()).unwrap();
         fs::write(legacy.join(format!("{foreign}.bin")), crate::attachments::seal(&[1u8; 32], foreign, b"x").unwrap()).unwrap();
         let ids = vec![a.to_string(), gone.to_string(), foreign.to_string(), a.to_string()];
-        let out = convert_legacy(&legacy, &dir, &local, &ids).unwrap();
-        // A missing file or one the key does not open is left out; duplicates once.
-        assert_eq!(out.len(), 1);
-        let c = &out[0];
-        assert_eq!((c.legacy_id.as_str(), c.id.as_str()), (a, "01234567-89ab-cdef-0123-456789abcdef"));
-        let blob = fs::read(dir.join(format!("{}.bin", c.id))).unwrap();
-        assert_eq!(crypto::open_file(&key_of(&c.file_key), &c.id, &blob).unwrap().as_slice(), b"old file");
+        let first = convert_legacy(&legacy, &dir, &local, &ids).unwrap();
+        // A missing file or one the key does not open is reported, not converted; duplicates once.
+        assert_eq!(first.converted.len(), 1);
+        let reasons: Vec<_> = first.skipped.iter().map(|s| (s.legacy_id.as_str(), s.reason.as_str())).collect();
+        assert_eq!(reasons, [(gone, "attachment_missing"), (foreign, "attachment_corrupt")]);
+        let c1 = &first.converted[0];
+        assert_eq!(c1.legacy_id, a);
+        assert!(crypto::is_uuid(&c1.id) && &c1.id[14..15] == "4", "a fresh v4 uuid: {}", c1.id);
+        assert_ne!(c1.id, "01234567-89ab-cdef-0123-456789abcdef", "never the hyphenated legacy id");
+
+        // A second run never reuses (or overwrites) the first run's id and key.
+        let second = convert_legacy(&legacy, &dir, &local, &[a.to_string()]).unwrap();
+        let c2 = &second.converted[0];
+        assert_ne!(c2.id, c1.id);
+        assert_ne!(*c2.file_key, *c1.file_key);
+        for c in [c1, c2] {
+            let blob = fs::read(dir.join(format!("{}.bin", c.id))).unwrap();
+            assert_eq!(crypto::open_file(&key_of(&c.file_key), &c.id, &blob).unwrap().as_slice(), b"old file");
+        }
         assert!(legacy.join(format!("{a}.bin")).exists(), "legacy files are never deleted");
-        assert_eq!(names(&dir), [format!("{}.bin", c.id)]);
+        assert_eq!(names(&dir).len(), 2, "no temp files are left");
         for bad in ["0123456789ABCDEF0123456789ABCDEF", "0123", "../../x"] {
             assert_eq!(convert_legacy(&legacy, &dir, &local, &[bad.to_string()]).err().as_deref(), Some("invalid_id"));
         }
         let _ = (fs::remove_dir_all(&legacy), fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn legacy_conversion_skips_oversized_files_and_write_failures() {
+        let (legacy, dir) = (temp("legacy-big"), temp("legacy-big-new"));
+        let local = [7u8; 32];
+        let (big, ok) = ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccccccccccc");
+        // Its wire form would exceed the upload cap: refused before it is read.
+        fs::File::create(legacy.join(format!("{big}.bin"))).unwrap().set_len(MAX_WIRE + 1).unwrap();
+        fs::write(legacy.join(format!("{ok}.bin")), crate::attachments::seal(&local, ok, b"fine").unwrap()).unwrap();
+        let out = convert_legacy(&legacy, &dir, &local, &[big.to_string(), ok.to_string()]).unwrap();
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!((out.skipped[0].legacy_id.as_str(), out.skipped[0].reason.as_str()), (big, "file_too_large"));
+        assert_eq!(out.converted.len(), 1);
+        // A store that cannot be written reports every entry instead of aborting the batch.
+        let nowhere = dir.join("missing-subdir");
+        let out = convert_legacy(&legacy, &nowhere, &local, &[ok.to_string(), ok.to_string()]).unwrap();
+        assert!(out.converted.is_empty());
+        assert_eq!(out.skipped.len(), 1);
+        assert!(out.skipped[0].reason.starts_with("write_failed"), "{}", out.skipped[0].reason);
+        assert_eq!(
+            serde_json::to_value(&out).unwrap()["skipped"][0]["legacyId"],
+            ok,
+            "camelCase like the other results"
+        );
+        let _ = (fs::remove_dir_all(&legacy), fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn new_files_never_replace_an_existing_one() {
+        let dir = temp("create-new");
+        let path = dir.join(format!("{ID}.bin"));
+        fs::write(&path, b"first").unwrap();
+        assert_eq!(write_new(&path, b"second").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(names(&dir), [format!("{ID}.bin")]);
+        write_new(&dir.join(format!("{ID2}.bin")), b"other").unwrap();
+        assert_eq!(fs::read(dir.join(format!("{ID2}.bin"))).unwrap(), b"other");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_temp_files_are_swept() {
+        let dir = temp("sweep");
+        let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+        let age = |name: &str| fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(old).unwrap();
+        for name in ["a.bin.1234abcd.tmp", "b.bin.00000000.tmp", format!("{ID}.bin").as_str()] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        age("a.bin.1234abcd.tmp");
+        age(&format!("{ID}.bin"));
+        sweep_temp(&dir);
+        // Only the stale temp file goes: a fresh one may belong to a running transfer.
+        assert_eq!(names(&dir), [format!("{ID}.bin"), "b.bin.00000000.tmp".to_string()]);
+        sweep_temp(&dir.join("absent"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -702,7 +861,19 @@ mod tests {
             _ => Reply::json(405, ""),
         });
         let target = format!("{}/api/blob/?pathname=u%2F{ID}", store.base);
-        let headers = json!({ "authorization": "Bearer blob-token", "x-api-version": "11", "x-content-length": "340" });
+        let headers = json!({
+            "authorization": "Bearer blob-token",
+            "x-api-version": "11",
+            "x-content-length": "340",
+            "transfer-encoding": "evil",
+            "connection": "evil",
+            "keep-alive": "evil",
+            "upgrade": "evil",
+            "te": "evil",
+            "trailer": "evil",
+            "proxy-authorization": "evil",
+            "proxy-connection": "evil",
+        });
         let answer = reserve_answer(&target, headers);
         let mock = Mock::start_full(move |r| match (r.method.as_str(), r.path.as_str()) {
             ("POST", "/v1/attachments") => Reply::json(200, answer.clone()),
@@ -719,6 +890,8 @@ mod tests {
         assert_eq!(put.bearer.as_deref(), Some("blob-token"));
         assert_eq!(put.headers.iter().filter(|(n, _)| n == "authorization").count(), 1);
         assert_eq!(put.header("x-api-version"), Some("11"));
+        // Hop-by-hop headers are never passed through.
+        assert!(put.headers.iter().all(|(n, v)| v != "evil" && !n.starts_with("proxy-")), "{:?}", put.headers);
         assert_eq!(put.bytes, blob);
         let _ = fs::remove_dir_all(&dir);
     }

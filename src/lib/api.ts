@@ -131,8 +131,20 @@ export interface RemoteAttachment {
 /** A legacy attachment re-encrypted for an account (`attachmentsConvertLegacy`). */
 export interface ConvertedAttachment {
   legacyId: string;
+  /** A fresh random uuid on every run (never derived from `legacyId`). */
   id: string;
   fileKey: string;
+}
+
+/** A legacy attachment that was not converted: `attachment_missing`, `attachment_corrupt`, `file_too_large` or `write_failed:...`. */
+export interface SkippedAttachment {
+  legacyId: string;
+  reason: string;
+}
+
+export interface LegacyConversion {
+  converted: ConvertedAttachment[];
+  skipped: SkippedAttachment[];
 }
 
 /** `account.exportTo`: referenced attachments that could not be fetched and are not in the backup. */
@@ -434,10 +446,11 @@ export const api = {
   },
 
   /**
-   * Local mode: re-encrypts legacy attachments into the account store under the hyphenated
-   * id and a new `fileKey` (legacy files stay). Missing or unreadable ones are left out.
+   * Local mode: re-encrypts legacy attachments into the account store, each under a fresh id
+   * and `fileKey` (legacy files stay). Each run yields new ids: use only the latest successful
+   * run's ids and keys; earlier uploads become orphans that reconcile removes.
    */
-  attachmentsConvertLegacy: async (ids: string[]): Promise<ConvertedAttachment[]> => {
+  attachmentsConvertLegacy: async (ids: string[]): Promise<LegacyConversion> => {
     if (isTauri) return invoke("attachments_convert_legacy", { ids });
     throw "desktop_only";
   },
