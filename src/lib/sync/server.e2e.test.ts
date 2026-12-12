@@ -109,7 +109,7 @@ class Device {
         const url = new URL(target.upload.url);
         // Never send anything off the loopback server; the bearer only to the API origin.
         expect(url.origin).toBe(new URL(SERVER).origin);
-        const put = await fetch(url, { method: "PUT", headers: { ...target.upload.headers, "content-type": "application/octet-stream", authorization: `Bearer ${token()}` }, body: bytes });
+        const put = await fetch(url, { method: "PUT", headers: { ...target.upload.headers, "content-type": "application/octet-stream", authorization: `Bearer ${token()}` }, body: new Blob([bytes.slice().buffer]) });
         expect(put.status).toBe(204);
         await call("POST", `/v1/attachments/${id}/complete`, undefined, token());
       },
