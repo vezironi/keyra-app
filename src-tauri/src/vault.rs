@@ -74,13 +74,12 @@ pub(crate) enum Mode {
     Account(AccountSession),
 }
 
-#[allow(dead_code)] // session_id/access are used by the auth commands
 pub(crate) struct AccountSession {
     pub(crate) vault_key: Zeroizing<[u8; 32]>,
     pub(crate) server: String,
     pub(crate) email: String,
     pub(crate) session_id: Option<String>,
-    /// Access token and when it was obtained; memory only.
+    /// Access token and when it expires; memory only.
     pub(crate) access: Option<(String, Instant)>,
 }
 
@@ -348,11 +347,44 @@ pub fn vault_export(app: AppHandle, state: State<VaultState>, path: String) -> R
     write_backup(&app, Path::new(&path))
 }
 
+/// The vault data inside an account cache (`{ v, data, cursor, synced, ... }`, owned by
+/// the sync engine); `invalid_vault` when there is none.
+fn data_of_cache(cache: &str) -> Result<serde_json::Value, String> {
+    serde_json::from_str::<serde_json::Value>(cache)
+        .ok()
+        .and_then(|mut v| v.get_mut("data").map(serde_json::Value::take))
+        .filter(serde_json::Value::is_object)
+        .ok_or_else(|| "invalid_vault".to_string())
+}
+
+/// Restores an account backup (`account_export`, format v2) as a normal local v1 vault:
+/// password -> master key -> wrap key -> vault key -> cache key -> `data`, re-encrypted
+/// under a fresh local key from the same password; attachments become legacy files.
+fn import_account_backup(app: &AppHandle, state: &VaultState, raw: &str, password: &str) -> Result<String, String> {
+    let (cache, bundled) = crate::account::cache::open_backup(raw, password)?;
+    let mut data = data_of_cache(&cache)?;
+    drop(cache);
+    let session = new_session(password)?;
+    let legacy = crate::attachments::from_account(&session.key, &mut data, &bundled);
+    let text = Zeroizing::new(serde_json::to_string(&data).map_err(|e| e.to_string())?);
+    write_file(&vault_path(app)?, &encrypt(&session, &text)?)?;
+    crate::attachments::replace_all(app, &legacy)?;
+    crate::hello::rewrap(app, &session.key);
+    *state.0.lock().unwrap() = Some(session);
+    Ok(text.to_string())
+}
+
 /// Restores a backup: verifies it opens with `password`, then replaces the current vault.
+/// A v2 file is an account backup and is restored as a local vault (local mode only).
 #[tauri::command]
 pub async fn vault_import(app: AppHandle, state: State<'_, VaultState>, path: String, password: String) -> Result<String, String> {
     refuse_if_account_file(crate::account::cache::exists(&app)?)?;
-    let mut file = read_file(Path::new(&path))?;
+    let raw = fs::read_to_string(&path).map_err(|e| format!("read_failed:{e}"))?;
+    let version = serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v| v.get("version").and_then(|v| v.as_u64()));
+    if version == Some(2) {
+        return import_account_backup(&app, &state, &raw, &password);
+    }
+    let mut file = parse_file(&raw)?;
     let (data, session) = open(&file, &password)?;
     let attachments = std::mem::take(&mut file.attachments);
     write_file(&vault_path(&app)?, &file)?;
@@ -510,6 +542,16 @@ mod tests {
         let (text, _) = open(&file, "correct horse").unwrap();
         assert_eq!(text, "{\"hello\":1}");
         assert!(open(&file, "wrong password").is_err());
+    }
+
+    #[test]
+    fn account_cache_yields_its_vault_data() {
+        let data = data_of_cache("{\"v\":1,\"data\":{\"version\":1,\"items\":[]},\"cursor\":4}").unwrap();
+        assert_eq!(data, serde_json::json!({ "version": 1, "items": [] }));
+        // A cache that was never filled (fresh sign-in) or has no data is not a vault.
+        for bad in ["", "{}", "{\"data\":null}", "not json"] {
+            assert_eq!(data_of_cache(bad).err().as_deref(), Some("invalid_vault"), "{bad}");
+        }
     }
 
     #[test]

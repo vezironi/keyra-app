@@ -110,6 +110,43 @@ pub(crate) fn replace_all(app: &AppHandle, bundled: &BTreeMap<String, String>) -
     Ok(())
 }
 
+/// Converts the attachments of an account backup (wire form, one `fileKey` per entry,
+/// AAD `keyra-att-v1|<uuid>`) into legacy files sealed with the local vault `key`.
+/// Every matching entry in `items` and `trash` gets the legacy id (the uuid without
+/// hyphens) and loses its `fileKey`. Entries whose file is missing from the backup or
+/// does not open are left as they are. Returns the legacy files for [`replace_all`].
+pub(crate) fn from_account(key: &[u8; 32], data: &mut serde_json::Value, bundled: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for list in ["items", "trash"] {
+        let Some(items) = data.get_mut(list).and_then(|v| v.as_array_mut()) else { continue };
+        for item in items {
+            let Some(entries) = item.get_mut("attachments").and_then(|v| v.as_array_mut()) else { continue };
+            for entry in entries {
+                let Some(obj) = entry.as_object_mut() else { continue };
+                let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let file_key: Option<Zeroizing<[u8; 32]>> = obj
+                    .get("fileKey")
+                    .and_then(|v| v.as_str())
+                    .and_then(|k| B64.decode(k).ok())
+                    .and_then(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
+                    .map(Zeroizing::new);
+                let (Some(file_key), Some(blob)) = (file_key, bundled.get(&id)) else { continue };
+                let Ok(blob) = B64.decode(blob) else { continue };
+                let Ok(plain) = crate::account::crypto::open_file(&file_key, &id, &blob) else { continue };
+                let legacy = id.replace('-', "");
+                if !valid_id(&legacy) {
+                    continue;
+                }
+                let Ok(sealed) = seal(key, &legacy, &plain) else { continue };
+                out.insert(legacy.clone(), B64.encode(sealed));
+                obj.insert("id".into(), legacy.into());
+                obj.remove("fileKey");
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn remove_all(app: &AppHandle) {
     if let Ok(dir) = dir(app) {
         let _ = fs::remove_dir_all(dir);
@@ -189,5 +226,35 @@ mod tests {
         assert_eq!(unseal(&key, id, &blob).unwrap().as_slice(), b"hello");
         assert!(unseal(&key, "ffffffffffffffffffffffffffffffff", &blob).is_err());
         assert!(unseal(&[4u8; 32], id, &blob).is_err());
+    }
+
+    #[test]
+    fn account_backup_attachments_become_legacy_files() {
+        use crate::account::crypto;
+        let local = [7u8; 32];
+        let (a, b, gone) = ("0f8fad5b-d9cb-469f-a165-70867728950e", "7c9e6679-7425-40de-944b-e07fc1f90ae7", "16fd2706-8baf-433b-82eb-8c7fada847da");
+        let fk = [2u8; 32];
+        let mut bundled = BTreeMap::new();
+        bundled.insert(a.to_string(), B64.encode(crypto::seal_file(&fk, a, b"in items").unwrap()));
+        bundled.insert(b.to_string(), B64.encode(crypto::seal_file(&fk, b, b"in trash").unwrap()));
+        let entry = |id: &str| serde_json::json!({ "id": id, "name": "f.txt", "size": 8, "addedAt": "x", "fileKey": B64.encode(fk) });
+        let mut data = serde_json::json!({
+            "items": [{ "id": "i1", "attachments": [entry(a), entry(gone)] }],
+            "trash": [{ "id": "i2", "attachments": [entry(b)] }],
+        });
+        let out = from_account(&local, &mut data, &bundled);
+        let legacy_a = a.replace('-', "");
+        let legacy_b = b.replace('-', "");
+        assert_eq!(out.len(), 2);
+        let open = |id: &str| unseal(&local, id, &B64.decode(&out[id]).unwrap()).unwrap().to_vec();
+        assert_eq!(open(&legacy_a), b"in items");
+        assert_eq!(open(&legacy_b), b"in trash");
+        let first = &data["items"][0]["attachments"][0];
+        assert_eq!(first["id"], legacy_a.as_str());
+        assert!(first.get("fileKey").is_none());
+        assert_eq!(first["name"], "f.txt");
+        assert_eq!(data["trash"][0]["attachments"][0]["id"], legacy_b.as_str());
+        // An attachment whose file is not in the backup is left as it was.
+        assert_eq!(data["items"][0]["attachments"][1]["id"], gone);
     }
 }

@@ -32,6 +32,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(vault::VaultState::default())
+        .manage(account::commands::AccountNet::default())
         .manage(shell::ShellState::default())
         .manage(browser::BrowserState::default())
         .setup(|app| Ok(shell::setup(app)?))
@@ -52,6 +53,24 @@ pub fn run() {
             account::cache::account_unlock,
             account::cache::account_save,
             account::cache::account_forget,
+            account::commands::account_signup_start,
+            account::commands::account_signup_finish,
+            account::commands::account_login,
+            account::commands::account_login_2fa,
+            account::commands::account_relogin,
+            account::commands::account_request,
+            account::commands::account_logout,
+            account::commands::account_change_password,
+            account::commands::account_rotate_kit,
+            account::commands::account_2fa_setup,
+            account::commands::account_2fa_enable,
+            account::commands::account_2fa_disable,
+            account::commands::account_delete_start,
+            account::commands::account_delete,
+            account::commands::account_recover_start,
+            account::commands::account_recover_finish,
+            account::commands::account_delete_request,
+            account::commands::account_export,
             hello::hello_status,
             hello::hello_enable,
             hello::hello_disable,

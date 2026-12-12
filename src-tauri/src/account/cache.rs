@@ -7,7 +7,7 @@
 //! ```
 //!
 //! `server` and `email` are kept in the clear only so the lock screen can name the
-//! account. `meta` seals `{ server, email }` under the cache key (AAD
+//! account (display only: nothing else reads them). `meta` seals `{ server, email }` under the cache key (AAD
 //! `keyra-account-meta-v1`); an unlock uses only the sealed values and refuses the
 //! file (`corrupt_account`) when the clear copies differ, so editing the file cannot
 //! redirect tokens to another server.
@@ -23,23 +23,28 @@
 //!
 //! File + session:
 //! - [`create`]`(app, state, server, email, kdf, &salt, wrapped_vault_key, vault_key, cache, refresh)`
-//!   writes a fresh `account.keyra` (replacing any existing one) and opens an account session.
+//!   writes a fresh `account.keyra` (replacing any existing one), forgets the Windows Hello
+//!   key and opens an account session.
 //! - [`write_refresh`]`(app, state, Option<&str>)` replaces (or clears) the stored refresh token.
 //! - [`read_refresh`]`(app, state) -> Option<Zeroizing<String>>` reads it back.
 //! - [`update_credentials`]`(app, state, kdf, &salt, wrapped_vault_key)` after a password
 //!   change; also re-wraps the Windows Hello key.
 //! - [`unlock_with_vault_key`]`(app, state, vault_key) -> cache` (Windows Hello unlock).
+//! - [`opens_with`]`(app, vault_key, server, email)`, [`stored_credentials`]`(app)`.
+//! - [`forget`]`(app, state)`, [`export`]`(app, state, path)`, [`open_backup`]`(raw, password)`.
 //! - [`exists`]`(app)`, [`path`]`(app)`.
 //!
 //! Session accessors (all `vault_locked` without a session, `wrong_mode` in local mode):
-//! - [`vault_key`], [`server`], [`email`], [`session_id`] / [`set_session_id`],
-//!   [`access_token`] / [`set_access_token`] (token + `Instant` it was obtained).
+//! - [`vault_key`], [`server`], [`email`], [`set_session_id`],
+//!   [`access_token`] / [`set_access_token`] (token + `Instant` it expires).
 //!
 //! Commands: `account_status`, `account_unlock`, `account_save`, `account_forget`.
+//!
+//! A backup (`account_export`) is this file without the refresh token plus the account
+//! attachment files as base64 (`attachments`); it opens offline with the master
+//! password that was valid when it was written ([`open_backup`]).
 
-// Parts of the API above have no caller until the auth commands land.
-#![allow(dead_code)]
-
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -71,9 +76,11 @@ struct Meta {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountFile {
     version: u32,
-    pub(crate) server: String,
-    pub(crate) email: String,
-    pub(crate) kdf: Kdf,
+    /// Display copy; the session reads the sealed `meta` instead.
+    server: String,
+    /// Display copy; the session reads the sealed `meta` instead.
+    email: String,
+    kdf: Kdf,
     salt: String,
     wrapped_vault_key: EncBlob,
     /// `{ server, email }` sealed under the cache key; the authoritative copy.
@@ -82,14 +89,20 @@ pub(crate) struct AccountFile {
     ciphertext: String,
     #[serde(default)]
     refresh: Option<EncBlob>,
+    /// Account attachment files (wire form, base64); only present in backups.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attachments: BTreeMap<String, String>,
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountStatus {
     exists: bool,
     unlocked: bool,
     email: Option<String>,
     server: Option<String>,
+    /// The server session of this device (an identifier, not a credential), once known.
+    session_id: Option<String>,
 }
 
 // ---- pure file logic -------------------------------------------------------
@@ -123,6 +136,7 @@ fn build(
         nonce: String::new(),
         ciphertext: String::new(),
         refresh: None,
+        attachments: BTreeMap::new(),
     };
     set_cache(&mut file, &ck, cache)?;
     set_refresh(&mut file, &ck, refresh)?;
@@ -141,6 +155,25 @@ fn parse(raw: &str) -> Result<AccountFile, String> {
 fn file_salt(file: &AccountFile) -> Result<[u8; 16], String> {
     let salt = B64.decode(&file.salt).map_err(|_| "corrupt_account")?;
     salt.try_into().map_err(|_| "corrupt_account".into())
+}
+
+/// The file as a backup: no refresh token (a backup must not carry a live session),
+/// plus the account attachment files.
+fn backup_of(mut file: AccountFile, attachments: BTreeMap<String, String>) -> AccountFile {
+    file.refresh = None;
+    file.attachments = attachments;
+    file
+}
+
+/// Opens a backup written by [`export`] (or a plain account file) with the master
+/// password valid at backup time: returns the cache JSON and the bundled attachments.
+pub(crate) fn open_backup(raw: &str, password: &str) -> Result<(Zeroizing<String>, BTreeMap<String, String>), String> {
+    let mut file = parse(raw)?;
+    // The parameters come from a file the user picked; bound them like server values.
+    crypto::check_kdf(file.kdf)?;
+    let vault_key = unwrap_vault_key(&file, password)?;
+    let cache = open_cache(&file, &cache_key(&vault_key))?;
+    Ok((cache, std::mem::take(&mut file.attachments)))
 }
 
 /// Offline unlock: password -> master key -> wrap key -> vault key.
@@ -246,6 +279,8 @@ fn with_account<T>(state: &VaultState, f: impl FnOnce(&mut AccountSession) -> T)
 }
 
 /// Writes a fresh `account.keyra` (replacing any existing one) and opens its session.
+/// A Windows Hello key wrapped for a previous vault must not survive into this account,
+/// so it is forgotten.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create(
     app: &AppHandle,
@@ -263,8 +298,47 @@ pub(crate) fn create(
     let mut guard = state.0.lock().unwrap();
     let session = account_session(&file, vault_key)?;
     write(app, &file)?;
+    crate::hello::forget(app);
     *guard = Some(session);
     Ok(())
+}
+
+/// Whether `account.keyra` belongs to this account: the vault key opens its cache and
+/// its sealed metadata names `server` and `email`. Used to keep the cache (and its
+/// unsynced edits) when the same account signs in again on this device.
+pub(crate) fn opens_with(app: &AppHandle, vault_key: &[u8; 32], server: &str, email: &str) -> bool {
+    let Ok(file) = read(app) else { return false };
+    let key = cache_key(vault_key);
+    open_cache(&file, &key).is_ok() && open_meta(&file, &key).is_ok_and(|m| m.server == server && m.email == email)
+}
+
+/// The prelogin values stored in the file (`kdf`, `salt`, `wrappedVaultKey`).
+pub(crate) fn stored_credentials(app: &AppHandle) -> Result<(Kdf, [u8; 16], EncBlob), String> {
+    let file = read(app)?;
+    Ok((file.kdf, file_salt(&file)?, file.wrapped_vault_key))
+}
+
+/// Account attachment files (`<uuid>.bin`, wire form) as base64, for a backup.
+fn bundle_attachments(app: &AppHandle) -> Result<BTreeMap<String, String>, String> {
+    let dir = vault::data_dir(app)?.join(ATTACHMENT_DIR);
+    let Ok(entries) = fs::read_dir(&dir) else { return Ok(BTreeMap::new()) };
+    let mut out = BTreeMap::new();
+    for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
+        if path.extension().is_some_and(|e| e == "bin") && crypto::is_uuid(&id) {
+            let blob = fs::read(&path).map_err(|e| format!("backup_failed:{e}"))?;
+            out.insert(id, B64.encode(blob));
+        }
+    }
+    Ok(out)
+}
+
+/// Writes a backup to `path` (see the module docs). Needs an unlocked account session.
+pub(crate) fn export(app: &AppHandle, state: &VaultState, path: &Path) -> Result<(), String> {
+    let guard = state.0.lock().unwrap();
+    require_account(&guard)?;
+    let backup = backup_of(read(app)?, bundle_attachments(app)?);
+    vault::write_json_atomic(path, &backup).map_err(|e| e.replace("write_failed", "backup_failed"))
 }
 
 /// Read-modify-write of the account file under the session lock.
@@ -317,9 +391,6 @@ pub(crate) fn server(state: &VaultState) -> Result<String, String> {
 pub(crate) fn email(state: &VaultState) -> Result<String, String> {
     with_account(state, |a| a.email.clone())
 }
-pub(crate) fn session_id(state: &VaultState) -> Result<Option<String>, String> {
-    with_account(state, |a| a.session_id.clone())
-}
 pub(crate) fn set_session_id(state: &VaultState, id: Option<String>) -> Result<(), String> {
     with_account(state, |a| a.session_id = id)
 }
@@ -335,18 +406,24 @@ pub(crate) fn set_access_token(state: &VaultState, access: Option<(String, Insta
 #[tauri::command]
 pub fn account_status(app: AppHandle, state: State<VaultState>) -> Result<AccountStatus, String> {
     if let Some(a) = state.0.lock().unwrap().as_ref().and_then(Session::account) {
-        return Ok(AccountStatus { exists: true, unlocked: true, email: Some(a.email.clone()), server: Some(a.server.clone()) });
+        return Ok(AccountStatus {
+            exists: true,
+            unlocked: true,
+            email: Some(a.email.clone()),
+            server: Some(a.server.clone()),
+            session_id: a.session_id.clone(),
+        });
     }
     let path = path(&app)?;
     if !path.exists() {
-        return Ok(AccountStatus { exists: false, unlocked: false, email: None, server: None });
+        return Ok(AccountStatus { exists: false, unlocked: false, email: None, server: None, session_id: None });
     }
     // Server and email are stored in the clear so the unlock screen can name the account.
     let (email, server) = match read_path(&path) {
         Ok(f) => (Some(f.email), Some(f.server)),
         Err(_) => (None, None),
     };
-    Ok(AccountStatus { exists: true, unlocked: false, email, server })
+    Ok(AccountStatus { exists: true, unlocked: false, email, server, session_id: None })
 }
 
 /// Offline unlock with the master password; returns the cache JSON.
@@ -367,20 +444,24 @@ pub fn account_save(app: AppHandle, state: State<VaultState>, cache: String) -> 
 
 /// Removes the account from this device: `account.keyra`, the account attachment
 /// store and the Windows Hello key. Used by sign-out and account deletion.
-#[tauri::command]
-pub fn account_forget(app: AppHandle, state: State<VaultState>) -> Result<(), String> {
+pub(crate) fn forget(app: &AppHandle, state: &VaultState) -> Result<(), String> {
     let mut guard = state.0.lock().unwrap();
-    let path = path(&app)?;
+    let path = path(app)?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("delete_failed:{e}"))?;
     }
     let _ = fs::remove_file(path.with_extension("keyra.tmp"));
-    let _ = fs::remove_dir_all(vault::data_dir(&app)?.join(ATTACHMENT_DIR));
-    crate::hello::forget(&app);
+    let _ = fs::remove_dir_all(vault::data_dir(app)?.join(ATTACHMENT_DIR));
+    crate::hello::forget(app);
     if guard.as_ref().is_some_and(|s| s.account().is_some()) {
         *guard = None;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub fn account_forget(app: AppHandle, state: State<VaultState>) -> Result<(), String> {
+    forget(&app, &state)
 }
 
 #[cfg(test)]
@@ -392,7 +473,7 @@ mod tests {
     const SALT: [u8; 16] = [5u8; 16];
     const VK: [u8; 32] = [9u8; 32];
     // Small Argon2 parameters keep the tests fast; production uses the server's values.
-    const KDF: Kdf = Kdf { m: 1024, t: 1, p: 1 };
+    const KDF: Kdf = Kdf { m: 1024, t: 3, p: 1 };
 
     fn wrapped(password: &str, salt: &[u8; 16], vk: &[u8; 32]) -> EncBlob {
         let master = crypto::master_key(password, salt, KDF).unwrap();
@@ -462,7 +543,7 @@ mod tests {
         let ck = cache_key(&Zeroizing::new(VK));
         let mut file = sample("{\"a\":1}", Some("rt"));
         let salt2 = [6u8; 16];
-        let kdf2 = Kdf { m: 2048, t: 1, p: 1 };
+        let kdf2 = Kdf { m: 2048, t: 3, p: 1 };
         let master = crypto::master_key("new password!", &salt2, kdf2).unwrap();
         let w2 = crypto::seal(&crypto::wrap_key(master.as_ref()), &VK, crypto::VAULT_KEY_AAD).unwrap();
         set_credentials(&mut file, kdf2, &salt2, w2);
@@ -495,6 +576,32 @@ mod tests {
         let mut file = sample("{}", None);
         file.meta = EncBlob { nonce: file.nonce.clone(), ciphertext: file.ciphertext.clone() };
         assert_eq!(account_session(&file, Zeroizing::new(VK)).err().as_deref(), Some("corrupt_account"));
+    }
+
+    #[test]
+    fn backup_opens_offline_and_carries_no_session() {
+        let file = sample("{\"v\":1,\"data\":{\"items\":[]}}", Some("rt-secret"));
+        let mut atts = BTreeMap::new();
+        atts.insert("0f8fad5b-d9cb-469f-a165-70867728950e".to_string(), B64.encode([1u8, 2, 3]));
+        let json = serde_json::to_string(&backup_of(file, atts.clone())).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value["refresh"].is_null(), "the backup must not carry the refresh token");
+        assert_eq!(value["version"], 2);
+        let (cache, got) = open_backup(&json, PW).unwrap();
+        assert_eq!(cache.as_str(), "{\"v\":1,\"data\":{\"items\":[]}}");
+        assert_eq!(got, atts);
+        assert_eq!(open_backup(&json, "not the password").err().as_deref(), Some("wrong_password"));
+        // A plain account file (no bundled attachments) opens the same way.
+        let plain = serde_json::to_string(&sample("{}", None)).unwrap();
+        assert!(open_backup(&plain, PW).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn backup_with_hostile_kdf_is_refused() {
+        let mut file = sample("{}", None);
+        file.kdf = Kdf { m: 4 * 1024 * 1024, t: 3, p: 1 };
+        let json = serde_json::to_string(&backup_of(file, BTreeMap::new())).unwrap();
+        assert_eq!(open_backup(&json, PW).err().as_deref(), Some("unsupported_kdf"));
     }
 
     #[test]
