@@ -24,6 +24,11 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_MARGIN: Duration = Duration::from_secs(60);
 /// Cap for a server-supplied `expiresIn`.
 const MAX_EXPIRES_IN: u64 = 24 * 3600;
+/// Largest response body read (`api:response_too_large` beyond it).
+const MAX_BODY: usize = 8 * 1024 * 1024;
+/// A sync pull page can hold up to 1000 records of up to 1 MB each, bounded in total by
+/// the 50 MB record quota; base64 and JSON framing put that near 70 MB.
+const MAX_SYNC_BODY: usize = 96 * 1024 * 1024;
 
 /// Where the tokens live: the account session (memory) and `account.keyra` (refresh).
 pub(crate) trait TokenStore: Send + Sync {
@@ -39,8 +44,8 @@ pub(crate) trait TokenStore: Send + Sync {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Tokens {
-    pub(crate) access_token: String,
-    pub(crate) refresh_token: String,
+    pub(crate) access_token: Zeroizing<String>,
+    pub(crate) refresh_token: Zeroizing<String>,
     pub(crate) expires_in: u64,
     pub(crate) session_id: String,
 }
@@ -56,8 +61,13 @@ impl Tokens {
 
     /// Stores the rotated refresh token first (it must not be lost), then the access token.
     pub(crate) fn store(&self, tokens: &dyn TokenStore) -> Result<(), String> {
-        tokens.set_refresh_token(Some(&self.refresh_token))?;
-        tokens.set_access(Some((self.access_token.clone(), self.expires_at())))?;
+        tokens.set_refresh_token(Some(self.refresh_token.as_str()))?;
+        self.store_memory(tokens)
+    }
+
+    /// The access token and session id only (the refresh token is already on disk).
+    pub(crate) fn store_memory(&self, tokens: &dyn TokenStore) -> Result<(), String> {
+        tokens.set_access(Some((self.access_token.to_string(), self.expires_at())))?;
         tokens.set_session_id(Some(self.session_id.clone()))
     }
 }
@@ -68,8 +78,10 @@ pub(crate) fn http() -> reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            // Same provider the updater installs; an earlier install is fine.
+            let _ = rustls::crypto::ring::default_provider().install_default();
             reqwest::Client::builder()
-                .use_rustls_tls()
+                .tls_backend_rustls()
                 .timeout(TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -155,9 +167,21 @@ impl<'a> Client<'a> {
         if let Some(body) = body {
             req = req.json(body);
         }
-        let res = req.send().await.map_err(|_| (0, "offline".to_string()))?;
+        let mut res = req.send().await.map_err(|_| (0, "offline".to_string()))?;
         let status = res.status().as_u16();
-        let text = res.text().await.map_err(|_| (0, "offline".to_string()))?;
+        let cap = if *method == Method::GET && (path == "/v1/sync" || path.starts_with("/v1/sync?")) { MAX_SYNC_BODY } else { MAX_BODY };
+        let too_large = || (status, "api:response_too_large".to_string());
+        if res.content_length().is_some_and(|n| n > cap as u64) {
+            return Err(too_large());
+        }
+        let mut raw = Vec::new();
+        while let Some(chunk) = res.chunk().await.map_err(|_| (0, "offline".to_string()))? {
+            if raw.len() + chunk.len() > cap {
+                return Err(too_large());
+            }
+            raw.extend_from_slice(&chunk);
+        }
+        let text = String::from_utf8_lossy(&raw);
         if !(200..300).contains(&status) {
             return Err((status, api_error(status, &text)));
         }
@@ -211,7 +235,7 @@ impl<'a> Client<'a> {
             Ok(value) => {
                 let fresh = Tokens::parse(&value)?;
                 fresh.store(tokens)?;
-                Ok(fresh.access_token)
+                Ok(fresh.access_token.to_string())
             }
             Err((_, e)) if e == "api:invalid_refresh_token" || e == "api:session_revoked" => {
                 // The cache stays usable offline; the frontend asks for the password again.
@@ -489,6 +513,23 @@ mod tests {
         assert_eq!(call("/v1/auth/signup/start").unwrap(), Value::Null);
         // An authenticated call needs a token store.
         assert_eq!(run(client.call(Method::GET, "/v1/account", None, true)).unwrap_err(), "vault_locked");
+    }
+
+    #[test]
+    fn oversized_responses_are_refused() {
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(9 * 1024 * 1024));
+        let mock = Mock::start(move |_| (200, big.clone()));
+        let client = Client::anonymous(parse_server(&mock.base).unwrap(), http());
+        assert_eq!(run(client.call(Method::GET, "/v1/account", None, false)).unwrap_err(), "api:response_too_large");
+        // A sync page may be larger (up to the account's record quota).
+        assert!(run(client.call(Method::GET, "/v1/sync?since=0", None, false)).is_ok());
+    }
+
+    #[test]
+    fn tokens_hold_secrets_in_zeroizing() {
+        let t = Tokens::parse(&serde_json::from_str(&tokens_json(7)).unwrap()).unwrap();
+        let (refresh, access): (&Zeroizing<String>, &Zeroizing<String>) = (&t.refresh_token, &t.access_token);
+        assert_eq!((refresh.as_str(), access.as_str()), ("rt7", "at7"));
     }
 
     #[test]

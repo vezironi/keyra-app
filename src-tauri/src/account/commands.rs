@@ -53,6 +53,7 @@ pub struct AccountNet {
 struct LoginCtx {
     server: String,
     email: String,
+    device: String,
     kdf: Kdf,
     salt: [u8; 16],
     wrap: Zeroizing<[u8; 32]>,
@@ -75,10 +76,14 @@ pub enum LoginResult {
     TwoFactor { challenge: String },
 }
 
+/// A new kit code. The server has already accepted it when this is returned, so it is
+/// handed back even if the local write failed (`localSaved: false`): the frontend shows
+/// it and then asks the user to sign in again.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryKit {
     recovery_code: String,
+    local_saved: bool,
 }
 
 #[derive(Serialize)]
@@ -264,6 +269,10 @@ impl NewKit {
     }
 }
 
+fn kit_result(kit: &NewKit, local: Result<(), String>) -> RecoveryKit {
+    RecoveryKit { recovery_code: kit.text(), local_saved: local.is_ok() }
+}
+
 /// The password + kit fields shared by `signup/finish` and `recovery/finish`.
 fn material_body(pw: &NewPassword, kit: &NewKit, device: &str) -> Map<String, Value> {
     let mut m = Map::new();
@@ -289,7 +298,7 @@ enum LoginStep {
 async fn login_step(client: &Client<'_>, server: &str, email: &str, password: &str, device: &str, relogin: bool) -> Result<LoginStep, String> {
     let (kdf, salt) = prelogin(client, email).await?;
     let master = derive(password, &salt, kdf).await?;
-    let ctx = LoginCtx { server: server.into(), email: email.into(), kdf, salt, wrap: crypto::wrap_key(master.as_ref()), relogin };
+    let ctx = LoginCtx { server: server.into(), email: email.into(), device: device.into(), kdf, salt, wrap: crypto::wrap_key(master.as_ref()), relogin };
     let body = json!({ "email": email, "authKey": B64.encode(crypto::auth_key(master.as_ref()).as_ref()), "deviceName": device });
     drop(master);
     let value = client.call(Method::POST, "/v1/auth/login", Some(body), false).await?;
@@ -334,19 +343,23 @@ fn set_aside(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Opens the account session for a signed-in account: keeps this device's cache when
-/// it is the same account (updating the prelogin values), otherwise writes a fresh file
-/// with `cache`.
+/// Opens the account session for a signed-in account and stores the session: keeps
+/// this device's cache when it is the same account (updating the prelogin values),
+/// otherwise writes a fresh file with an empty cache. The refresh token goes into the
+/// same file write.
 #[allow(clippy::too_many_arguments)]
-fn adopt(app: &AppHandle, state: &VaultState, server: &str, email: &str, kdf: Kdf, salt: &[u8; 16], wrapped: EncBlob, vault_key: Zeroizing<[u8; 32]>, cache_text: &str) -> Result<(), String> {
+fn adopt(app: &AppHandle, state: &VaultState, ctx_server: &str, email: &str, device: &str, kdf: Kdf, salt: &[u8; 16], wrapped: EncBlob, vault_key: Zeroizing<[u8; 32]>, tokens: &Tokens) -> Result<(), String> {
     if cache::exists(app)? {
-        if cache::opens_with(app, &vault_key, server, email) {
+        if cache::opens_with(app, &vault_key, ctx_server, email) {
+            let key = vault_key.clone();
             cache::unlock_with_vault_key(app, state, vault_key)?;
-            return cache::update_credentials(app, state, kdf, salt, wrapped);
+            cache::update_credentials(app, state, &key, kdf, salt, wrapped)?;
+            return tokens.store(&SessionTokens { app, state });
         }
         set_aside(app)?;
     }
-    cache::create(app, state, server, email, kdf, salt, wrapped, vault_key, cache_text, None)
+    cache::create(app, state, ctx_server, email, device, kdf, salt, wrapped, vault_key, "", Some(tokens.refresh_token.as_str()))?;
+    tokens.store_memory(&SessionTokens { app, state })
 }
 
 /// Finishes a sign-in from the login (or 2FA) response.
@@ -360,12 +373,12 @@ fn finish_login(app: &AppHandle, state: &VaultState, ctx: LoginCtx, value: &Valu
             return Err("corrupt_account".into());
         }
         if cache::stored_credentials(app)? != (ctx.kdf, ctx.salt, wrapped.clone()) {
-            cache::update_credentials(app, state, ctx.kdf, &ctx.salt, wrapped)?;
+            cache::update_credentials(app, state, &vault_key, ctx.kdf, &ctx.salt, wrapped)?;
         }
+        tokens.store(&SessionTokens { app, state })
     } else {
-        adopt(app, state, &ctx.server, &ctx.email, ctx.kdf, &ctx.salt, wrapped, vault_key, "")?;
+        adopt(app, state, &ctx.server, &ctx.email, &ctx.device, ctx.kdf, &ctx.salt, wrapped, vault_key, &tokens)
     }
-    tokens.store(&SessionTokens { app, state })
 }
 
 /// `recovery/verify`: the single-use recovery token and the vault key unwrapped with the kit.
@@ -433,6 +446,7 @@ pub async fn account_signup_finish(
     lang: Option<String>,
     cache: String,
 ) -> Result<RecoveryKit, String> {
+    let password = Zeroizing::new(password);
     check_password(&password)?;
     let (client, server) = anon(&server)?;
     if cache::exists(&app)? {
@@ -442,14 +456,18 @@ pub async fn account_signup_finish(
     let vault_key = random::<32>();
     let pw = new_password(&password, &vault_key).await?;
     let kit = new_kit(&vault_key)?;
-    let mut body = material_body(&pw, &kit, &pick_device_name(device_name));
+    let device = pick_device_name(device_name);
+    let mut body = material_body(&pw, &kit, &device);
     body.insert("email".into(), email.clone().into());
     body.insert("code".into(), code.into());
     let value = client.call(Method::POST, "/v1/auth/signup/finish", Some(with_lang(Value::Object(body), lang)), false).await?;
-    let tokens = Tokens::parse(&value)?;
-    cache::create(&app, &state, &server, &email, pw.kdf, &pw.salt, pw.wrapped, vault_key, &cache, None)?;
-    tokens.store(&SessionTokens { app: &app, state: &state })?;
-    Ok(RecoveryKit { recovery_code: kit.text() })
+    // The account exists from here on: the kit is returned whatever happens locally.
+    let local = Tokens::parse(&value).and_then(|tokens| {
+        let refresh = Some(tokens.refresh_token.as_str());
+        cache::create(&app, &state, &server, &email, &device, pw.kdf, &pw.salt, pw.wrapped, vault_key, &cache, refresh)?;
+        tokens.store_memory(&SessionTokens { app: &app, state: &state })
+    });
+    Ok(kit_result(&kit, local))
 }
 
 /// Signs in. On `ok` the account session is open with an empty cache (or this
@@ -464,6 +482,7 @@ pub async fn account_login(
     password: String,
     device_name: Option<String>,
 ) -> Result<LoginResult, String> {
+    let password = Zeroizing::new(password);
     let (client, server) = anon(&server)?;
     let step = login_step(&client, &server, &normalize_email(&email), &password, &pick_device_name(device_name), false).await?;
     drop(password);
@@ -521,9 +540,12 @@ pub async fn account_login_2fa(
 /// prelogin values are updated.
 #[tauri::command]
 pub async fn account_relogin(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>, password: String) -> Result<LoginResult, String> {
+    let password = Zeroizing::new(password);
     let (client, server) = anon(&cache::server(&state)?)?;
     let email = cache::email(&state)?;
-    let step = login_step(&client, &server, &email, &password, &default_device_name(), true).await?;
+    // The name chosen at sign-in, so the device keeps its name in the sessions list.
+    let device = cache::device_name(&app, &state)?.unwrap_or_else(default_device_name);
+    let step = login_step(&client, &server, &email, &password, &device, true).await?;
     drop(password);
     finish_step(&app, &state, &net, step)
 }
@@ -563,6 +585,7 @@ pub async fn account_change_password(
     current: String,
     next: String,
 ) -> Result<(), String> {
+    let (current, next) = (Zeroizing::new(current), Zeroizing::new(next));
     check_password(&next)?;
     let tokens = SessionTokens { app: &app, state: &state };
     let client = authed(&state, &net, &tokens)?;
@@ -577,12 +600,15 @@ pub async fn account_change_password(
         "wrappedVaultKey": pw.wrapped,
     });
     client.call(Method::POST, "/v1/account/password", Some(body), true).await?;
-    cache::update_credentials(&app, &state, pw.kdf, &pw.salt, pw.wrapped)
+    // The server now only accepts the new password. If the file still held the old
+    // wrapped key, the old password would keep opening it offline: TS forces a re-login.
+    cache::update_credentials(&app, &state, &vault_key, pw.kdf, &pw.salt, pw.wrapped).map_err(|_| "password_changed_local_failed".to_string())
 }
 
 /// Replaces the recovery kit; returns the new code.
 #[tauri::command]
 pub async fn account_rotate_kit(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>, password: String) -> Result<RecoveryKit, String> {
+    let password = Zeroizing::new(password);
     let tokens = SessionTokens { app: &app, state: &state };
     let client = authed(&state, &net, &tokens)?;
     let vault_key = cache::vault_key(&state)?;
@@ -594,11 +620,12 @@ pub async fn account_rotate_kit(app: AppHandle, state: State<'_, VaultState>, ne
         "recoveryWrappedVaultKey": kit.wrapped,
     });
     client.call(Method::POST, "/v1/account/recovery", Some(body), true).await?;
-    Ok(RecoveryKit { recovery_code: kit.text() })
+    Ok(kit_result(&kit, Ok(())))
 }
 
 #[tauri::command]
 pub async fn account_2fa_setup(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>, password: String) -> Result<TotpSetup, String> {
+    let password = Zeroizing::new(password);
     let tokens = SessionTokens { app: &app, state: &state };
     let client = authed(&state, &net, &tokens)?;
     let auth = current_auth_key(&client, &cache::email(&state)?, &password).await?;
@@ -614,6 +641,7 @@ pub async fn account_2fa_enable(app: AppHandle, state: State<'_, VaultState>, ne
 
 #[tauri::command]
 pub async fn account_2fa_disable(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>, password: String, code: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     let tokens = SessionTokens { app: &app, state: &state };
     let client = authed(&state, &net, &tokens)?;
     let auth = current_auth_key(&client, &cache::email(&state)?, &password).await?;
@@ -631,6 +659,7 @@ pub async fn account_delete_start(app: AppHandle, state: State<'_, VaultState>, 
 /// Deletes the account immediately, then removes it from this device.
 #[tauri::command]
 pub async fn account_delete(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>, password: String, code: String) -> Result<(), String> {
+    let password = Zeroizing::new(password);
     {
         let tokens = SessionTokens { app: &app, state: &state };
         let client = authed(&state, &net, &tokens)?;
@@ -662,6 +691,7 @@ pub async fn account_recover_finish(
     new_password: String,
     device_name: Option<String>,
 ) -> Result<RecoveryKit, String> {
+    let (new_password, recovery_code) = (Zeroizing::new(new_password), Zeroizing::new(recovery_code));
     // Checked before `verify`, which spends the email code.
     check_password(&new_password)?;
     let kit_bytes = crypto::parse_recovery_code(&recovery_code)?;
@@ -671,13 +701,13 @@ pub async fn account_recover_finish(
     let (token, vault_key) = recovery_verify(&client, &email, &code, &kit_bytes).await?;
     let pw = self::new_password(&new_password, &vault_key).await?;
     let kit = new_kit(&vault_key)?;
-    let mut body = material_body(&pw, &kit, &pick_device_name(device_name));
+    let device = pick_device_name(device_name);
+    let mut body = material_body(&pw, &kit, &device);
     body.insert("recoveryToken".into(), token.as_str().into());
     let value = client.call(Method::POST, "/v1/recovery/finish", Some(Value::Object(body)), false).await?;
-    let tokens = Tokens::parse(&value)?;
-    adopt(&app, &state, &server, &email, pw.kdf, &pw.salt, pw.wrapped, vault_key, "")?;
-    tokens.store(&SessionTokens { app: &app, state: &state })?;
-    Ok(RecoveryKit { recovery_code: kit.text() })
+    // The old kit is dead server-side now: the new one is returned whatever happens locally.
+    let local = Tokens::parse(&value).and_then(|tokens| adopt(&app, &state, &server, &email, &device, pw.kdf, &pw.salt, pw.wrapped, vault_key, &tokens));
+    Ok(kit_result(&kit, local))
 }
 
 /// Email-only deletion request (the account is deleted at the earliest 7 days later).
@@ -743,7 +773,8 @@ mod tests {
         assert_eq!(ctx.kdf, TEST_KDF);
         let wrapped = blob_of(&value["wrappedVaultKey"]).unwrap();
         assert_eq!(*unwrap_key(&ctx.wrap, &wrapped).unwrap(), VK);
-        assert_eq!(Tokens::parse(&value).unwrap().refresh_token, "r");
+        assert_eq!(Tokens::parse(&value).unwrap().refresh_token.as_str(), "r");
+        assert_eq!(ctx.device, "Laptop");
         let seen = mock.seen.lock().unwrap().clone();
         let login: Value = serde_json::from_str(&seen[1].body).unwrap();
         assert_eq!(login["deviceName"], "Laptop");
@@ -827,6 +858,16 @@ mod tests {
     }
 
     #[test]
+    fn the_kit_survives_a_failed_local_write() {
+        let kit = new_kit(&VK).unwrap();
+        let text = kit.text();
+        let ok = kit_result(&kit, Ok(()));
+        assert_eq!(serde_json::to_value(&ok).unwrap(), json!({ "recoveryCode": text, "localSaved": true }));
+        let failed = kit_result(&kit, Err("write_failed:disk full".into()));
+        assert_eq!(serde_json::to_value(&failed).unwrap(), json!({ "recoveryCode": text, "localSaved": false }));
+    }
+
+    #[test]
     fn device_names() {
         assert_eq!(device_name(Some("  Laptop  ".into())), "Laptop");
         assert_eq!(device_name(Some("   ".into())), "Keyra Desktop");
@@ -871,6 +912,9 @@ mod tests {
             serde_json::to_value(LoginResult::TwoFactor { challenge: "c".into() }).unwrap(),
             json!({ "status": "2fa", "challenge": "c" })
         );
-        assert_eq!(serde_json::to_value(RecoveryKit { recovery_code: "X".into() }).unwrap(), json!({ "recoveryCode": "X" }));
+        assert_eq!(
+            serde_json::to_value(RecoveryKit { recovery_code: "X".into(), local_saved: true }).unwrap(),
+            json!({ "recoveryCode": "X", "localSaved": true })
+        );
     }
 }

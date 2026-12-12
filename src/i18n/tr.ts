@@ -161,6 +161,7 @@ export const tr = {
     invalid_recovery_code: "Kurtarma kodu geçersiz. Kitteki 26 karakteri kontrol edin.",
     invalid_server: "Sunucu adresi geçersiz. https:// ile başlamalı (yerel test için http://localhost).",
     offline: "Sunucuya ulaşılamadı. İnternet bağlantınızı kontrol edin.",
+    password_changed_local_failed: "Ana parola değiştirildi ancak bu cihaza kaydedilemedi. Yeni parolanızla yeniden giriş yapın.",
     session_expired: "Oturumunuzun süresi doldu. Devam etmek için yeniden giriş yapın.",
     unsupported_kdf: "Sunucu desteklenmeyen şifreleme ayarları gönderdi",
     corrupt_vault: "Kasa dosyası bozuk",

@@ -378,6 +378,7 @@ fn import_account_backup(app: &AppHandle, state: &VaultState, raw: &str, passwor
 /// A v2 file is an account backup and is restored as a local vault (local mode only).
 #[tauri::command]
 pub async fn vault_import(app: AppHandle, state: State<'_, VaultState>, path: String, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     refuse_if_account_file(crate::account::cache::exists(&app)?)?;
     let raw = fs::read_to_string(&path).map_err(|e| format!("read_failed:{e}"))?;
     let version = serde_json::from_str::<serde_json::Value>(&raw).ok().and_then(|v| v.get("version").and_then(|v| v.as_u64()));

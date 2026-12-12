@@ -162,6 +162,7 @@ export const en: Dictionary = {
     invalid_recovery_code: "Invalid recovery code. Check the 26 characters on your kit.",
     invalid_server: "Invalid server address. It must start with https:// (http://localhost for local testing).",
     offline: "Couldn't reach the server. Check your internet connection.",
+    password_changed_local_failed: "Your master password was changed but couldn't be saved on this device. Sign in again with the new password.",
     session_expired: "Your session has expired. Sign in again to continue.",
     unsupported_kdf: "The server sent unsupported encryption settings",
     corrupt_vault: "The vault file is corrupted",

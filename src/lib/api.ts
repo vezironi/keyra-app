@@ -37,6 +37,11 @@ export type LoginResult = { status: "ok" } | { status: "2fa"; challenge: string 
 /** A freshly generated recovery kit code (`XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XX`); show it once. */
 export interface RecoveryKitResult {
   recoveryCode: string;
+  /**
+   * `false` when the server accepted the kit but writing this device's account file
+   * failed: show the kit anyway, then ask the user to sign in again.
+   */
+  localSaved: boolean;
 }
 
 export interface TotpSetup {
@@ -454,7 +459,7 @@ export const api = {
       mockAccount.write({ server, email, password: args.password, cache: args.cache });
       mockAccount.unlocked = true;
       mockAccount.sessionId = crypto.randomUUID();
-      return { recoveryCode: kit };
+      return { recoveryCode: kit, localSaved: true };
     },
 
     /** Signs in; `2fa` means `login2fa` must follow with the authenticator code. */
@@ -502,6 +507,7 @@ export const api = {
       return api.account.forget();
     },
 
+    /** `password_changed_local_failed`: the server took the new password but the file was not updated; force a re-login. */
     changePassword: async (current: string, next: string): Promise<void> => {
       if (isTauri) return invoke("account_change_password", { current, next });
       if (next.length < 8) throw "password_too_short";
@@ -515,7 +521,7 @@ export const api = {
       if (isTauri) return invoke("account_rotate_kit", { password });
       const u = mockServer.reauth(password);
       u.kit = mockServer.newKit();
-      return { recoveryCode: u.kit };
+      return { recoveryCode: u.kit, localSaved: true };
     },
 
     twoFactorSetup: async (password: string): Promise<TotpSetup> => {
@@ -579,7 +585,7 @@ export const api = {
       u.kit = mockServer.newKit();
       u.totp = "off";
       mockServer.signIn(server, email, args.newPassword);
-      return { recoveryCode: u.kit };
+      return { recoveryCode: u.kit, localSaved: true };
     },
 
     /** Email-only deletion (7 days later), with the code from `recoverStart`. */

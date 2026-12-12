@@ -22,13 +22,14 @@
 //! ## API for the auth/sync commands (`pub(crate)`)
 //!
 //! File + session:
-//! - [`create`]`(app, state, server, email, kdf, &salt, wrapped_vault_key, vault_key, cache, refresh)`
+//! - [`create`]`(app, state, server, email, device, kdf, &salt, wrapped_vault_key, vault_key, cache, refresh)`
 //!   writes a fresh `account.keyra` (replacing any existing one), forgets the Windows Hello
 //!   key and opens an account session.
 //! - [`write_refresh`]`(app, state, Option<&str>)` replaces (or clears) the stored refresh token.
 //! - [`read_refresh`]`(app, state) -> Option<Zeroizing<String>>` reads it back.
-//! - [`update_credentials`]`(app, state, kdf, &salt, wrapped_vault_key)` after a password
-//!   change; also re-wraps the Windows Hello key.
+//! - [`update_credentials`]`(app, state, &vault_key, kdf, &salt, wrapped_vault_key)` after a
+//!   password change (no open session needed); also re-wraps the Windows Hello key.
+//! - [`device_name`]`(app, state)`: the device name sealed at sign-in.
 //! - [`unlock_with_vault_key`]`(app, state, vault_key) -> cache` (Windows Hello unlock).
 //! - [`opens_with`]`(app, vault_key, server, email)`, [`stored_credentials`]`(app)`.
 //! - [`forget`]`(app, state)`, [`export`]`(app, state, path)`, [`open_backup`]`(raw, password)`.
@@ -70,6 +71,9 @@ const META_AAD: &str = "keyra-account-meta-v1";
 struct Meta {
     server: String,
     email: String,
+    /// The device name chosen at sign-in, reused by re-login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -111,6 +115,7 @@ pub(crate) fn cache_key(vault_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     crypto::hkdf32(vault_key, CACHE_INFO)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn build(
     server: &str,
@@ -122,8 +127,24 @@ fn build(
     cache: &str,
     refresh: Option<&str>,
 ) -> Result<AccountFile, String> {
+    build_with_device(server, email, "", kdf, salt, wrapped_vault_key, vault_key, cache, refresh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_with_device(
+    server: &str,
+    email: &str,
+    device: &str,
+    kdf: Kdf,
+    salt: &[u8; 16],
+    wrapped_vault_key: EncBlob,
+    vault_key: &[u8; 32],
+    cache: &str,
+    refresh: Option<&str>,
+) -> Result<AccountFile, String> {
     let ck = cache_key(vault_key);
-    let meta = Meta { server: server.to_string(), email: email.to_string() };
+    let device = (!device.is_empty()).then(|| device.to_string());
+    let meta = Meta { server: server.to_string(), email: email.to_string(), device };
     let meta_json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|e| e.to_string())?);
     let mut file = AccountFile {
         version: FORMAT_VERSION as u32,
@@ -253,7 +274,7 @@ fn open_meta(file: &AccountFile, cache_key: &[u8; 32]) -> Result<Meta, String> {
 /// An account session built only from the sealed metadata.
 fn account_session(file: &AccountFile, vault_key: Zeroizing<[u8; 32]>) -> Result<Session, String> {
     let key = cache_key(&vault_key);
-    let Meta { server, email } = open_meta(file, &key)?;
+    let Meta { server, email, .. } = open_meta(file, &key)?;
     Ok(Session {
         key,
         mode: Mode::Account(AccountSession { vault_key, server, email, session_id: None, access: None }),
@@ -287,6 +308,7 @@ pub(crate) fn create(
     state: &VaultState,
     server: &str,
     email: &str,
+    device: &str,
     kdf: Kdf,
     salt: &[u8; 16],
     wrapped_vault_key: EncBlob,
@@ -294,7 +316,7 @@ pub(crate) fn create(
     cache: &str,
     refresh: Option<&str>,
 ) -> Result<(), String> {
-    let file = build(server, email, kdf, salt, wrapped_vault_key, &vault_key, cache, refresh)?;
+    let file = build_with_device(server, email, device, kdf, salt, wrapped_vault_key, &vault_key, cache, refresh)?;
     let mut guard = state.0.lock().unwrap();
     let session = account_session(&file, vault_key)?;
     write(app, &file)?;
@@ -318,10 +340,16 @@ pub(crate) fn stored_credentials(app: &AppHandle) -> Result<(Kdf, [u8; 16], EncB
     Ok((file.kdf, file_salt(&file)?, file.wrapped_vault_key))
 }
 
-/// Account attachment files (`<uuid>.bin`, wire form) as base64, for a backup.
-fn bundle_attachments(app: &AppHandle) -> Result<BTreeMap<String, String>, String> {
-    let dir = vault::data_dir(app)?.join(ATTACHMENT_DIR);
-    let Ok(entries) = fs::read_dir(&dir) else { return Ok(BTreeMap::new()) };
+/// The device name stored at sign-in, if any.
+pub(crate) fn device_name(app: &AppHandle, state: &VaultState) -> Result<Option<String>, String> {
+    let guard = state.0.lock().unwrap();
+    let session = require_account(&guard)?;
+    Ok(open_meta(&read(app)?, &session.key)?.device)
+}
+
+/// Account attachment files (`<uuid>.bin`, wire form) in `dir` as base64, for a backup.
+fn bundle_attachments(dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let Ok(entries) = fs::read_dir(dir) else { return Ok(BTreeMap::new()) };
     let mut out = BTreeMap::new();
     for path in entries.filter_map(|e| e.ok().map(|e| e.path())) {
         let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else { continue };
@@ -334,10 +362,15 @@ fn bundle_attachments(app: &AppHandle) -> Result<BTreeMap<String, String>, Strin
 }
 
 /// Writes a backup to `path` (see the module docs). Needs an unlocked account session.
+/// The file is read under the session lock; the attachment reads and the write run
+/// outside it so saves are not held up.
 pub(crate) fn export(app: &AppHandle, state: &VaultState, path: &Path) -> Result<(), String> {
-    let guard = state.0.lock().unwrap();
-    require_account(&guard)?;
-    let backup = backup_of(read(app)?, bundle_attachments(app)?);
+    let (file, dir) = {
+        let guard = state.0.lock().unwrap();
+        require_account(&guard)?;
+        (read(app)?, vault::data_dir(app)?.join(ATTACHMENT_DIR))
+    };
+    let backup = backup_of(file, bundle_attachments(&dir)?);
     vault::write_json_atomic(path, &backup).map_err(|e| e.replace("write_failed", "backup_failed"))
 }
 
@@ -360,15 +393,24 @@ pub(crate) fn read_refresh(app: &AppHandle, state: &VaultState) -> Result<Option
     read_refresh_blob(&read(app)?, &session.key)
 }
 
+/// Writes new prelogin values into the file at `path`, without a session: only a file
+/// whose cache opens with `vault_key` (this account) is changed, else `corrupt_account`.
+fn write_credentials_at(path: &Path, vault_key: &[u8; 32], kdf: Kdf, salt: &[u8; 16], wrapped_vault_key: EncBlob) -> Result<(), String> {
+    let mut file = read_path(path)?;
+    open_cache(&file, &cache_key(vault_key))?;
+    set_credentials(&mut file, kdf, salt, wrapped_vault_key);
+    vault::write_json_atomic(path, &file)
+}
+
 /// Stores the new prelogin values after a password change and re-wraps the Hello key.
-pub(crate) fn update_credentials(app: &AppHandle, state: &VaultState, kdf: Kdf, salt: &[u8; 16], wrapped_vault_key: EncBlob) -> Result<(), String> {
-    update(app, state, |file, _| {
-        set_credentials(file, kdf, salt, wrapped_vault_key);
-        Ok(())
-    })?;
-    if let Ok(key) = vault_key(state) {
-        crate::hello::rewrap(app, &key);
+/// Works whether or not the session is still open (it may be locked while the server
+/// call ran), so the old password cannot keep opening the file offline.
+pub(crate) fn update_credentials(app: &AppHandle, state: &VaultState, vault_key: &[u8; 32], kdf: Kdf, salt: &[u8; 16], wrapped_vault_key: EncBlob) -> Result<(), String> {
+    {
+        let _serialised = state.0.lock().unwrap();
+        write_credentials_at(&path(app)?, vault_key, kdf, salt, wrapped_vault_key)?;
     }
+    crate::hello::rewrap(app, &Zeroizing::new(*vault_key));
     Ok(())
 }
 
@@ -429,6 +471,7 @@ pub fn account_status(app: AppHandle, state: State<VaultState>) -> Result<Accoun
 /// Offline unlock with the master password; returns the cache JSON.
 #[tauri::command]
 pub async fn account_unlock(app: AppHandle, state: State<'_, VaultState>, password: String) -> Result<String, String> {
+    let password = Zeroizing::new(password);
     let file = read(&app)?;
     let vault_key = unwrap_vault_key(&file, &password)?;
     let session = account_session(&file, vault_key)?;
@@ -602,6 +645,33 @@ mod tests {
         file.kdf = Kdf { m: 4 * 1024 * 1024, t: 3, p: 1 };
         let json = serde_json::to_string(&backup_of(file, BTreeMap::new())).unwrap();
         assert_eq!(open_backup(&json, PW).err().as_deref(), Some("unsupported_kdf"));
+    }
+
+    #[test]
+    fn credentials_are_written_without_a_session() {
+        let dir = std::env::temp_dir().join(format!("keyra-cred-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("account.keyra");
+        vault::write_json_atomic(&path, &sample("{\"a\":1}", Some("rt"))).unwrap();
+        let salt2 = [6u8; 16];
+        let w2 = wrapped("new password!", &salt2, &VK);
+        write_credentials_at(&path, &VK, KDF, &salt2, w2.clone()).unwrap();
+        let file = read_path(&path).unwrap();
+        assert_eq!(*unwrap_vault_key(&file, "new password!").unwrap(), VK);
+        assert_eq!(unwrap_vault_key(&file, PW).unwrap_err(), "wrong_password");
+        assert_eq!(open_cache(&file, &cache_key(&Zeroizing::new(VK))).unwrap().as_str(), "{\"a\":1}");
+        // Another account's file (a different vault key) is never touched.
+        assert_eq!(write_credentials_at(&path, &[1u8; 32], KDF, &salt2, w2).err().as_deref(), Some("corrupt_account"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sealed_meta_keeps_the_device_name() {
+        let vk = Zeroizing::new(VK);
+        let file = build_with_device("https://s", "a@b.c", "Work PC", KDF, &SALT, wrapped(PW, &SALT, &VK), &vk, "{}", None).unwrap();
+        assert_eq!(open_meta(&reparse(&file), &cache_key(&vk)).unwrap().device.as_deref(), Some("Work PC"));
+        // Files written before the device name existed still open.
+        assert!(open_meta(&sample("{}", None), &cache_key(&vk)).is_ok());
     }
 
     #[test]
