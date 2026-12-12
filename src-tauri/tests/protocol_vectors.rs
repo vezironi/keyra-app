@@ -38,7 +38,7 @@ fn recovery_vectors() {
     let v = vectors();
     let code: [u8; 16] = arr(b(&v, "recoveryCodeBytes"));
     assert_eq!(format_recovery_code(&code), v["recoveryCode"].as_str().unwrap());
-    assert_eq!(parse_recovery_code(v["recoveryCode"].as_str().unwrap()).unwrap(), code);
+    assert_eq!(*parse_recovery_code(v["recoveryCode"].as_str().unwrap()).unwrap(), code);
     assert_eq!(recovery_auth_key(&code).as_slice(), b(&v, "recoveryAuthKey"));
     let wrap = recovery_wrap_key(&code);
     assert_eq!(wrap.as_slice(), b(&v, "recoveryWrapKey"));
@@ -105,11 +105,11 @@ fn recovery_code_parsing_rules() {
     let v = vectors();
     let code: [u8; 16] = arr(b(&v, "recoveryCodeBytes"));
     let text = v["recoveryCode"].as_str().unwrap();
-    assert_eq!(parse_recovery_code(&text.to_lowercase()).unwrap(), code);
-    assert_eq!(parse_recovery_code(&text.replace('-', " ")).unwrap(), code);
+    assert_eq!(*parse_recovery_code(&text.to_lowercase()).unwrap(), code);
+    assert_eq!(*parse_recovery_code(&text.replace('-', " ")).unwrap(), code);
     // O/I/L substitutions: "810M" -> "8I0M" and "81OM"
-    assert_eq!(parse_recovery_code(&text.replacen("810M", "8lOM", 1)).unwrap(), code);
-    assert_eq!(parse_recovery_code(&text.replacen("810M", "8IOM", 1)).unwrap(), code);
+    assert_eq!(*parse_recovery_code(&text.replacen("810M", "8lOM", 1)).unwrap(), code);
+    assert_eq!(*parse_recovery_code(&text.replacen("810M", "8IOM", 1)).unwrap(), code);
     let bad = "invalid_recovery_code";
     let c25 = text.replace('-', "")[..25].to_string();
     assert_eq!(parse_recovery_code(&c25).err().as_deref(), Some(bad));

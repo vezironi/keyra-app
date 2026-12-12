@@ -149,24 +149,27 @@ pub fn format_recovery_code(bytes: &[u8; 16]) -> String {
         .join("-")
 }
 
-pub fn parse_recovery_code(text: &str) -> Result<[u8; 16], String> {
+/// Parses a typed recovery code (case-insensitive, `-` and whitespace ignored,
+/// `O` -> `0`, `I`/`L` -> `1`). Only ASCII letters are case-folded, so Unicode
+/// look-alikes (dotless i, long s) are rejected rather than mapped onto symbols.
+pub fn parse_recovery_code(text: &str) -> Result<Zeroizing<[u8; 16]>, String> {
     let bad = || "invalid_recovery_code".to_string();
-    let cleaned: Vec<char> = text
+    let cleaned: Zeroizing<Vec<char>> = Zeroizing::new(text
         .chars()
         .filter(|c| *c != '-' && !c.is_whitespace())
-        .flat_map(|c| c.to_uppercase())
+        .map(|c| c.to_ascii_uppercase())
         .map(|c| match c {
             'O' => '0',
             'I' | 'L' => '1',
             c => c,
         })
-        .collect();
+        .collect());
     if cleaned.len() != 26 {
         return Err(bad());
     }
-    let mut out = [0u8; 16];
+    let mut out = Zeroizing::new([0u8; 16]);
     let (mut acc, mut bits, mut n) = (0u32, 0u32, 0usize);
-    for ch in cleaned {
+    for &ch in cleaned.iter() {
         let v = ALPHABET.iter().position(|&a| a as char == ch).ok_or_else(bad)? as u32;
         acc = (acc << 5) | v;
         bits += 5;
@@ -181,6 +184,19 @@ pub fn parse_recovery_code(text: &str) -> Result<[u8; 16], String> {
         return Err(bad());
     }
     Ok(out)
+}
+
+/// Bounds for server-supplied KDF parameters (API.md): `m` at most 1 GiB, `t` 3 to 10,
+/// `p = 1`, and `m` at least 64 MiB except in debug builds (small values keep local
+/// test servers fast). Anything else is `unsupported_kdf`, checked before deriving.
+pub fn check_kdf(kdf: Kdf) -> Result<(), String> {
+    let min_m = if cfg!(debug_assertions) { 8 } else { 65536 };
+    let ok = (min_m..=1_048_576).contains(&kdf.m) && (3..=10).contains(&kdf.t) && kdf.p == 1;
+    if ok {
+        Ok(())
+    } else {
+        Err("unsupported_kdf".into())
+    }
 }
 
 /// Lowercase hyphenated UUID shape (8-4-4-4-12), as the server requires.
@@ -199,4 +215,35 @@ pub fn hyphenate_legacy_id(hex32: &str) -> Option<String> {
     ok.then(|| {
         format!("{}-{}-{}-{}-{}", &hex32[0..8], &hex32[8..12], &hex32[12..16], &hex32[16..20], &hex32[20..32])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_kdf_bounds() {
+        let k = |m, t, p| check_kdf(Kdf { m, t, p });
+        assert!(k(65536, 3, 1).is_ok());
+        assert!(k(1048576, 10, 1).is_ok());
+        for (m, t, p) in [(1048577, 3, 1), (65536, 2, 1), (65536, 11, 1), (65536, 3, 2), (65536, 3, 0)] {
+            assert_eq!(k(m, t, p).err().as_deref(), Some("unsupported_kdf"), "{m} {t} {p}");
+        }
+        // Small memory is a debug-build convenience for local test servers only.
+        assert_eq!(k(1024, 3, 1).is_ok(), cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn recovery_code_parsing_is_ascii_only() {
+        let bytes = [0x5au8; 16];
+        let text = format_recovery_code(&bytes);
+        assert_eq!(*parse_recovery_code(&text).unwrap(), bytes);
+        assert_eq!(*parse_recovery_code(&text.to_lowercase()).unwrap(), bytes);
+        // Unicode case mapping must not turn look-alikes into valid symbols:
+        // dotless i uppercases to 'I' (-> 1), long s to 'S'.
+        let one = format_recovery_code(&[0x08u8; 16]);
+        assert!(one.contains('1') || one.contains('S'), "{one}");
+        let tricked = one.replacen('1', "\u{131}", 1).replacen('S', "\u{17f}", 1);
+        assert_eq!(parse_recovery_code(&tricked).err().as_deref(), Some("invalid_recovery_code"));
+    }
 }
