@@ -12,6 +12,9 @@ export interface VaultStatus {
   path: string;
   /** `account` when an account file exists (it wins over a local vault). */
   mode: VaultMode;
+  /** Size and modification time (ms) of `vault.keyra` (identifies an imported file); null without it. */
+  size?: number | null;
+  modifiedMs?: number | null;
 }
 
 /** The account cached on this device (`account.keyra`, src-tauri/src/account/cache.rs). */

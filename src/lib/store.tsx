@@ -2,7 +2,8 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { writeText, clear } from "@tauri-apps/plugin-clipboard-manager";
 import type { Page, VaultData, VaultFilter } from "./types";
 import { api, errorMessage, isTauri } from "./api";
-import { applyRemovals, rebase, sync as runEngine, type CacheState, type SyncResult, type Transport } from "./sync/engine";
+import { applyRemovals, rebase, sync as runEngine, type CacheState, type ImportMarker, type SyncResult, type Transport } from "./sync/engine";
+import { finishImportRetry } from "./account/link";
 import { createScheduler, type RunOutcome, type Scheduler } from "./sync/schedule";
 import { createTransport } from "./sync/transport";
 import { serializeCache } from "./sync/cache";
@@ -113,6 +114,13 @@ interface VaultContextValue {
    * pull), then leaves the vault for the join import flow.
    */
   importLocal: (accountPassword: string) => Promise<void>;
+  /** Account mode: a leftover vault import that ended partial (see `CacheState.importedFrom`). */
+  pendingImport: () => ImportMarker | undefined;
+  /**
+   * Completes that import without importing again: syncs, and once nothing is unsynced,
+   * pending or skipped, retires the local vault (unless attachments were left out).
+   */
+  finishImport: () => Promise<"done" | "partial" | "keptLocal">;
 }
 
 export type AccountFlow = "signup" | "signin";
@@ -285,7 +293,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
       for (const id of stale) {
         if (transport.current !== tr) return;
         // Re-checked per file: the vault may have gained a reference meanwhile (a sync, an undo).
-        const again = staleLocalAttachments([{ id, modifiedMs: 0 }], dataRef.current, cacheState.current?.pendingUploads ?? [id], Date.now());
+        const again = staleLocalAttachments([{ id, modifiedMs: 0 }], dataRef.current, cacheState.current?.pendingUploads ?? [id], Date.now(), cacheState.current?.undecryptable);
         if (again.length) await tr.removeLocalAttachment(id).catch(() => {});
       }
     } catch {
@@ -334,7 +342,10 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
       settle("error", codeOf(e));
       return "retry";
     }
-    setIssues(issuesOf(r.report.skipped, rb.state.undecryptable));
+    const nextIssues = issuesOf(r.report.skipped, rb.state.undecryptable);
+    // Read right after a run (sign-out guard, import retry), before the next render.
+    issuesRef.current = nextIssues;
+    setIssues(nextIssues);
 
     const err = r.report.error;
     // requireRelogin() during this run: a result from before it cannot clear it.
@@ -379,14 +390,20 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
     }
   };
 
-  // Account mode: a fresh Transport and scheduler per session; the first sync runs on unlock.
-  useEffect(() => {
-    if (!account) return;
+  /** A fresh Transport and scheduler (at unlock, and again when a sign-out fails half-way). */
+  const startSync = () => {
     const tr = createTransport();
     transport.current = tr;
     const s = createScheduler({ run: () => runRef.current(), hasFocus: () => document.hasFocus() });
     scheduler.current = s;
-    const onFocus = () => s.focus();
+    return s;
+  };
+
+  // Account mode: the first sync runs on unlock.
+  useEffect(() => {
+    if (!account) return;
+    const s = startSync();
+    const onFocus = () => scheduler.current?.focus();
     window.addEventListener("focus", onFocus);
     // Deferred so React's dev double-mount never starts two runs on two transports.
     const first = window.setTimeout(() => void s.now(), 0);
@@ -394,8 +411,9 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
       window.clearTimeout(first);
       window.removeEventListener("focus", onFocus);
       s.dispose();
-      if (transport.current === tr) transport.current = null;
-      if (scheduler.current === s) scheduler.current = null;
+      scheduler.current?.dispose();
+      transport.current = null;
+      scheduler.current = null;
     };
     // The session (and so `account`) is fixed for the provider's lifetime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -464,7 +482,13 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
       const c = await checkSignOut();
       if (c.blocked && !(force && c.issueOnly)) throw "unsynced";
       stopSession();
-      await api.account.logout();
+      try {
+        await api.account.logout();
+      } catch (e) {
+        // Still signed in here (the account file could not be removed): keep syncing.
+        void startSync().now();
+        throw e;
+      }
       setSignOutOpen(false);
       onSignedOut?.();
     },
@@ -491,6 +515,28 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
     },
     [account, onImportLocal, checkSignOut, stopSession],
   );
+
+  const pendingImport = useCallback(() => cacheState.current?.importedFrom, []);
+
+  const finishImport = useCallback(async () => {
+    const marker = cacheState.current?.importedFrom;
+    if (!marker) throw "unknown";
+    const res = await finishImportRetry(marker, {
+      sync: async () => {
+        await scheduler.current?.now();
+        const st = cacheState.current;
+        const clean = !!st && settled.current === "idle" && issuesRef.current.length === 0 && !signOutCheck(st, dataRef.current, []).blocked;
+        return { clean };
+      },
+      retire: (ids) => api.vaultRetire(ids),
+    });
+    if (res === "done" && cacheState.current) {
+      const { importedFrom: _done, ...st } = cacheState.current;
+      cacheState.current = st;
+      await write(dataRef.current);
+    }
+    return res;
+  }, [write]);
 
   const saveNow = useCallback(async () => {
     window.clearTimeout(timer.current);
@@ -572,7 +618,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
 
   return (
     <VaultContext.Provider
-      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, signOut, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow, importLocal }}
+      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, signOut, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow, importLocal, pendingImport, finishImport }}
     >
       {children}
     </VaultContext.Provider>

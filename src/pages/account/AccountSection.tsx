@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from
 import { AlertTriangle, Coffee, FolderInput, KeyRound, Loader2, LogIn, LogOut, RefreshCw, ShieldCheck, Trash2, UserPlus, UserX } from "lucide-react";
 import { Button, ConfirmModal, Field, Modal, SecretInput } from "@/components/kit";
 import { api, errorMessage, isTauri, type AccountInfo, type Leftover } from "@/lib/api";
+import type { ImportMarker } from "@/lib/sync/engine";
 import { needsRelogin, useVault } from "@/lib/store";
 import { isDemo } from "@/lib/demo";
 import { BUY_ME_A_COFFEE_URL } from "@/lib/links";
@@ -465,7 +466,7 @@ function CancelDeletionModal({ onClose, onDone }: { onClose: () => void; onDone:
       }
       setPassword("");
       const after = await api.account.status().catch(() => null);
-      if (before && after?.sessionId && after.sessionId !== before) await api.account.request("DELETE", `/v1/account/sessions/${before}`).catch(() => {});
+      if (before && after?.sessionId && after.sessionId !== before) await api.account.request("DELETE", `/v1/account/sessions/${encodeURIComponent(before)}`).catch(() => {});
       if (sync.status === "relogin") sync.relogged();
       const info = await api.account.request<AccountInfo>("GET", "/v1/account").catch(() => null);
       toast(info?.deletionScheduledFor ? t("settings.account.deletion.stillScheduled") : t("settings.account.deletion.cancelled"), info?.deletionScheduledFor ? "error" : "success");
@@ -513,8 +514,10 @@ function CancelDeletionModal({ onClose, onDone }: { onClose: () => void; onDone:
  * files (delete). Shown only when there is something.
  */
 function Leftovers() {
-  const { toast, importLocal } = useVault();
+  const { toast, importLocal, pendingImport, finishImport } = useVault();
   const [vaultHere, setVaultHere] = useState(false);
+  /** The leftover vault is the one a partial import already merged (offer completing it, never a re-import). */
+  const [imported, setImported] = useState<ImportMarker | null>(null);
   const [files, setFiles] = useState<Leftover[]>([]);
   const [busy, setBusy] = useState(false);
   const [deleting, setDeleting] = useState<Leftover | null>(null);
@@ -524,12 +527,30 @@ function Leftovers() {
     if (!isTauri) return;
     const [s, list] = await Promise.all([api.status().catch(() => null), api.account.leftovers().catch(() => [] as Leftover[])]);
     setVaultHere(!!s?.exists);
+    const m = pendingImport();
+    const same = (a: number | null | undefined, b: number | null | undefined) => a == null || b == null || a === b;
+    // An unknown size or time counts as the same file: a duplicate import is the worse mistake.
+    setImported(m && s?.exists && same(m.vaultModifiedMs, s.modifiedMs) && same(m.vaultSize, s.size) ? m : null);
     setFiles([...list].sort((a, b) => a.name.localeCompare(b.name)));
-  }, []);
+  }, [pendingImport]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  const retry = async () => {
+    setBusy(true);
+    try {
+      const res = await finishImport();
+      if (res === "done") toast(t("settings.account.leftovers.retryDone"), "success");
+      else if (res === "partial") toast(t("settings.account.leftovers.retryPartial"), "error");
+      await load();
+    } catch (e) {
+      toast(errorMessage(e), "error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const keepAside = async () => {
     setBusy(true);
@@ -564,11 +585,21 @@ function Leftovers() {
         {vaultHere && (
           <div className="flex flex-col gap-2 rounded-lg border border-amber-500/40 bg-amber-500/5 p-3">
             <span className="text-sm font-semibold text-fg">{t("settings.account.leftovers.vault")}</span>
-            <span className="text-xs font-medium text-fg-3">{t("settings.account.leftovers.vaultDesc")}</span>
+            <span className="text-xs font-medium text-fg-3">
+              {imported ? t(imported.skipped > 0 ? "settings.account.leftovers.importedKept" : "settings.account.leftovers.imported") : t("settings.account.leftovers.vaultDesc")}
+            </span>
             <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="primary" icon={FolderInput} disabled={busy} onClick={() => setImporting(true)}>
-                {t("settings.account.leftovers.import")}
-              </Button>
+              {!imported ? (
+                <Button size="sm" variant="primary" icon={FolderInput} disabled={busy} onClick={() => setImporting(true)}>
+                  {t("settings.account.leftovers.import")}
+                </Button>
+              ) : (
+                imported.skipped === 0 && (
+                  <Button size="sm" variant="primary" icon={RefreshCw} disabled={busy} onClick={retry}>
+                    {t("settings.account.leftovers.retry")}
+                  </Button>
+                )
+              )}
               <Button size="sm" disabled={busy} onClick={keepAside}>
                 {t("settings.account.leftovers.keepAside")}
               </Button>

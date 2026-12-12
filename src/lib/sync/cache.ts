@@ -37,7 +37,11 @@ export function parseCache(json: string): CacheState {
     (c.undecryptable !== undefined && !strings(c.undecryptable))
   )
     throw "invalid_cache";
-  return { ...(c as CacheState), data: normalizeIds(migrate(c.data as VaultData)) };
+  const m = c.importedFrom as Partial<NonNullable<CacheState["importedFrom"]>> | undefined;
+  // A malformed marker is dropped rather than failing the whole cache.
+  const importedFrom = m && typeof m === "object" && strings(m.retireIds) && typeof m.skipped === "number" && typeof m.at === "string" ? (m as CacheState["importedFrom"]) : undefined;
+  const { importedFrom: _raw, ...rest } = c as CacheState;
+  return { ...rest, ...(importedFrom ? { importedFrom } : {}), data: normalizeIds(migrate(c.data as VaultData)) };
 }
 
 /** The cache of a device that has pulled nothing yet. */

@@ -40,6 +40,24 @@ export interface CacheState {
    * (their attachments are unknown). Missing in older caches = none.
    */
   undecryptable?: string[];
+  /**
+   * A leftover local vault was merged into this account but the move did not finish
+   * (`joinLocalVault` partial). Settings then offers to complete it instead of importing the
+   * same vault again (which would duplicate every item under fresh ids). Kept by sync.
+   */
+  importedFrom?: ImportMarker;
+}
+
+/** Which local vault file was imported (by its size and modification time) and what retiring it needs. */
+export interface ImportMarker {
+  vaultModifiedMs: number | null;
+  vaultSize: number | null;
+  /** ISO time of the import. */
+  at: string;
+  /** Legacy attachment ids converted for the account (deleted with the vault on retire). */
+  retireIds: string[];
+  /** Legacy attachments left out of the account: then the local vault is never retired. */
+  skipped: number;
 }
 
 export interface WireRecord {
@@ -571,7 +589,8 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
   const data = join(cur.values(), local);
   const cursor = pin === null ? head : Math.min(pin, head);
   return {
-    state: { v: 1, data, cursor, synced, pendingUploads: [...pending], undecryptable },
+    // Fields the engine doesn't own (e.g. `importedFrom`) carry over.
+    state: { ...state, v: 1, data, cursor, synced, pendingUploads: [...pending], undecryptable },
     data,
     report,
     snapshot: local,

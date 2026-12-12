@@ -8,7 +8,9 @@
 import type { LegacyConversion, RecoveryKitResult, SkippedAttachment } from "../api";
 import type { Attachment, VaultData, VaultItem } from "../types";
 import { uid } from "../format";
-import { rebase, type CacheState, type SyncReport, type SyncResult } from "../sync/engine";
+import { rebase, type CacheState, type ImportMarker, type SyncReport, type SyncResult } from "../sync/engine";
+
+export type { ImportMarker };
 import { freshCache, serializeCache } from "../sync/cache";
 import { normalizeIds, SYNCED_SETTINGS } from "../sync/records";
 
@@ -197,6 +199,18 @@ export interface MoveResult {
   retireError?: string;
   /** Something reached the server: a retry can never be `failed`. */
   pushed: boolean;
+  /** `failed` with `keepAccount`: the pre-import cache was written back (account and local vault unchanged). */
+  restored?: boolean;
+}
+
+export interface JoinOptions {
+  /**
+   * The account was already in use on this device (a leftover vault imported from Settings):
+   * a `failed` move writes the pre-import cache back instead of forgetting the account.
+   */
+  keepAccount?: boolean;
+  /** Recorded in the merged state, so a partial move is completed later rather than re-imported. */
+  marker?: ImportMarker;
 }
 
 /**
@@ -263,12 +277,35 @@ export async function finishLink(prepared: PreparedVault, state: CacheState, dep
  * Never rejects: a failure is a `partial` result whose state holds the merged vault, so a
  * retry (`finishMove` on it) pushes the same new ids instead of importing a second copy.
  */
-export async function joinLocalVault(prepared: PreparedVault, remoteState: CacheState, remote: VaultData, deps: MoveDeps): Promise<MoveResult> {
+export async function joinLocalVault(prepared: PreparedVault, remoteState: CacheState, remote: VaultData, deps: MoveDeps, opts: JoinOptions = {}): Promise<MoveResult> {
   const data = importIntoAccount(prepared.data, remote);
-  const state: CacheState = { ...remoteState, data, pendingUploads: [...new Set([...remoteState.pendingUploads, ...prepared.uploadIds])] };
+  const state: CacheState = { ...remoteState, data, pendingUploads: [...new Set([...remoteState.pendingUploads, ...prepared.uploadIds])], ...(opts.marker ? { importedFrom: opts.marker } : {}) };
+  // Nothing reached the server: put the account back exactly as it was before the merge.
+  const restore = () => deps.save(serializeCache(remoteState, remote));
   try {
-    return await finishMove(prepared, state, data, deps);
+    const res = await finishMove(prepared, state, data, opts.keepAccount ? { ...deps, forget: restore } : deps);
+    if (res.outcome === "failed" && opts.keepAccount) return { ...res, state: remoteState, data: remote, restored: true };
+    // Retired: nothing left to complete.
+    if (res.outcome === "done" && !res.keptLocal && res.state.importedFrom) {
+      const { importedFrom: _done, ...state } = res.state;
+      return { ...res, state };
+    }
+    return res;
   } catch (e) {
     return { outcome: "partial", state, data, error: typeof e === "string" ? e : "unknown", pushed: true };
   }
+}
+
+/**
+ * Settings retry of an import that ended `partial` ("Tekrar dene"): the merged records (with
+ * the ids the first attempt gave them) are already in the account cache, so this only syncs
+ * (`deps.sync`, the store's run: `clean` when nothing is unsynced, pending or skipped) and then
+ * retires the local vault as `finishMove` would. Never imports again.
+ */
+export async function finishImportRetry(marker: ImportMarker, deps: { sync: () => Promise<{ clean: boolean }>; retire: (legacyIds: string[]) => Promise<void> }): Promise<"done" | "partial" | "keptLocal"> {
+  const { clean } = await deps.sync();
+  if (!clean) return "partial";
+  if (marker.skipped > 0) return "keptLocal";
+  await deps.retire(marker.retireIds);
+  return "done";
 }

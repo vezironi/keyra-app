@@ -415,6 +415,7 @@ export const tr = {
     move: {
       converting: "Ekler hazırlanıyor…",
       failed: "Aktarım başarısız oldu; yerel kasan olduğu gibi duruyor.",
+      importFailed: "Aktarım başarısız; hesabın ve yerel kasan değişmedi",
       keptLocal: "Bazı ekler taşınamadığı için yerel kasa dosyası silinmedi.",
       partial: "Aktarım tamamlanmadı, tekrar dene",
       partialDesc: "Kayıtların bir kısmı sunucuya ulaştı. Yerel kasa dosyası, aktarım tamamlanana kadar silinmez.",
@@ -638,6 +639,11 @@ export const tr = {
         title: "Kurtarma kiti",
       },
       leftovers: {
+        imported: "Bu yerel kasa hesaba aktarıldı ama aktarım tamamlanmadı. Yeniden aktarma (kayıtlar çoğalır); eksikleri tamamla.",
+        importedKept: "Bu yerel kasa hesaba aktarıldı; bazı ekler taşınamadığı için dosya silinmedi. İstersen kenara ayırabilirsin.",
+        retry: "Tekrar dene (eksikleri tamamla)",
+        retryDone: "Aktarım tamamlandı; yerel kasa kaldırıldı",
+        retryPartial: "Hâlâ sunucuya ulaşmamış kayıtlar var. Biraz sonra tekrar dene.",
         accountReplaced: "Başka bir hesabın dosyası",
         delete: "Sil",
         deleteConfirm: "{name} kalıcı olarak silinecek. Bu dosya yalnızca bu bilgisayarda; silinince geri getirilemez.",
@@ -670,8 +676,8 @@ export const tr = {
       retry: "Tekrar dene",
       signOut: {
         anyway: "Yine de çıkış yap",
-        anywayConfirm_one: "{count} kayıt sunucuya hiç ulaşmadı ve çıkış yapınca bu bilgisayardan silinecek. Dışa aktardıysan sorun yok. Yine de çıkış yapılsın mı?",
-        anywayConfirm_other: "{count} kayıt sunucuya hiç ulaşmadı ve çıkış yapınca bu bilgisayardan silinecek. Dışa aktardıysan sorun yok. Yine de çıkış yapılsın mı?",
+        anywayConfirm_one: "{count} kayıt senkronize edilemiyor: ya sunucuya hiç ulaşmadı ya da sunucudaki kopyası bu cihazda açılamıyor. Çıkış yapınca bu bilgisayardaki kopyaları silinir. Dışa aktardıysan sorun yok. Yine de çıkış yapılsın mı?",
+        anywayConfirm_other: "{count} kayıt senkronize edilemiyor: ya sunucuya hiç ulaşmadı ya da sunucudaki kopyası bu cihazda açılamıyor. Çıkış yapınca bu bilgisayardaki kopyaları silinir. Dışa aktardıysan sorun yok. Yine de çıkış yapılsın mı?",
         blockedTitle: "Senkronize edilmemiş değişiklikler var",
         blocked_one: "{count} değişiklik henüz sunucuya ulaşmadı. Çıkış yaparsan kaybolur. Önce senkronize et ya da bir yedek dışa aktar.",
         blocked_other: "{count} değişiklik henüz sunucuya ulaşmadı. Çıkış yaparsan kaybolur. Önce senkronize et ya da bir yedek dışa aktar.",

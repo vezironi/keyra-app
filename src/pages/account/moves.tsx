@@ -3,7 +3,7 @@ import { HardDrive, LogIn } from "lucide-react";
 import { Button, Field, SecretInput } from "@/components/kit";
 import { api, errorMessage } from "@/lib/api";
 import { emptyVault, migrate } from "@/lib/defaults";
-import { finishMove, joinLocalVault, legacyAttachmentIds, prepareLocalVault, type MoveDeps, type MoveResult, type PreparedVault } from "@/lib/account/link";
+import { finishMove, joinLocalVault, type ImportMarker, legacyAttachmentIds, prepareLocalVault, type MoveDeps, type MoveResult, type PreparedVault } from "@/lib/account/link";
 import { applyRemovals, rebase, sync as runEngine, type CacheState, type Transport } from "@/lib/sync/engine";
 import { freshCache, serializeCache } from "@/lib/sync/cache";
 import { normalizeIds } from "@/lib/sync/records";
@@ -128,7 +128,7 @@ export function MoveOutcomeView({
   if (current.outcome === "done") return <Busy title={t("onboard.move.progress")} />;
   if (current.outcome === "failed")
     return (
-      <FlowCard title={t("onboard.move.failed")} onSubmit={onRolledBack}>
+      <FlowCard title={current.restored ? t("onboard.move.importFailed") : t("onboard.move.failed")} onSubmit={onRolledBack}>
         {current.error && <ErrorText error={current.error} />}
         <SubmitButton busy={false}>{t("onboard.continue")}</SubmitButton>
       </FlowCard>
@@ -207,7 +207,14 @@ export function AfterSignIn({
       const pulled = await pullFresh((count) => setStage({ kind: "busy", title: t("onboard.pull.title"), count }));
       if (pulled.error) throw pulled.error;
       setStage({ kind: "busy", title: t("onboard.move.progress") });
-      setStage({ kind: "outcome", prepared, result: await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keepAccount)) });
+      // A leftover vault into an account in use: remember which file was imported, so a
+      // partial move is completed later instead of importing it a second time.
+      let marker: ImportMarker | undefined;
+      if (keepAccount) {
+        const s = await api.status().catch(() => null);
+        marker = { vaultModifiedMs: s?.modifiedMs ?? null, vaultSize: s?.size ?? null, at: new Date().toISOString(), retireIds: prepared.retireIds, skipped: prepared.skipped.length };
+      }
+      setStage({ kind: "outcome", prepared, result: await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keepAccount), { keepAccount, marker }) });
     } catch (e) {
       setError(e);
       setStage({ kind: "choose" });

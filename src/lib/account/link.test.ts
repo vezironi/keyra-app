@@ -4,9 +4,9 @@ import type { LegacyConversion, RecoveryKitResult } from "../api";
 import type { Attachment, LoginItem, Subscription, TrashedItem, VaultData } from "../types";
 import { join, normalizeIds, split } from "../sync/records";
 import { sync as runEngine, type CacheState } from "../sync/engine";
-import { freshCache, parseCache } from "../sync/cache";
+import { freshCache, parseCache, serializeCache } from "../sync/cache";
 import { FakeServer, fakeTransport, fromB64 } from "../sync/fakeServer";
-import { classify, finishLink, importIntoAccount, joinLocalVault, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
+import { classify, finishImportRetry, finishLink, importIntoAccount, joinLocalVault, type ImportMarker, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LEGACY_A = "0123456789abcdef0123456789abcdef";
@@ -395,5 +395,68 @@ describe("joinLocalVault", () => {
     expect(again.outcome).toBe("done");
     expect(again.data.items.map((i) => i.id).sort()).toEqual(res.data.items.map((i) => i.id).sort());
     expect([...server.records.values()].filter((r) => r.type === "item")).toHaveLength(res.data.items.length);
+  });
+});
+
+describe("importing a leftover vault into an account in use (keepAccount)", () => {
+  const marker: ImportMarker = { vaultModifiedMs: 1765500000000, vaultSize: 1234, at: "2026-12-12T00:00:00.000Z", retireIds: [LEGACY_A], skipped: 0 };
+  const plain = () => ({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })) });
+
+  it("restores the pre-import cache when nothing reached the server, and never forgets the account", async () => {
+    const server = new FakeServer();
+    const other = normalizeIds(remoteVault());
+    await runEngine(freshCache(other), other, fakeTransport(server));
+    const f = fakeDeps(server);
+    const pulled = await runEngine(freshCache(), migrate({}), fakeTransport(server));
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
+    const p = await prepareLocalVault(plain(), async () => ({ converted: [], skipped: [] }));
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { keepAccount: true, marker });
+    expect(res.outcome).toBe("failed");
+    expect(res.restored).toBe(true);
+    expect(f.forgotten).toBe(false);
+    // The cache on disk is the pulled account again: no imported item is left to push.
+    expect(f.saved).toBe(serializeCache(pulled.state, pulled.data));
+    expect(res.data.items.map((i) => i.id)).toEqual(pulled.data.items.map((i) => i.id));
+    expect(parseCache(f.saved).importedFrom).toBeUndefined();
+  });
+
+  it("records the import in the cache on a partial result, and the engine keeps that marker", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const pulled = await runEngine(freshCache(), migrate({}), fakeTransport(server));
+    let fail = true;
+    const save = f.deps.save;
+    f.deps.save = async (json) => (fail ? Promise.reject("write_failed:x") : save(json));
+    const p = await prepareLocalVault(plain(), async () => ({ converted: [], skipped: [] }));
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { keepAccount: true, marker });
+    expect(res.outcome).toBe("partial");
+    expect(res.state.importedFrom).toEqual(marker);
+    // "Later": the store syncs this state; the marker survives the run (no fresh re-import offered).
+    fail = false;
+    const r = await runEngine(res.state, res.data, fakeTransport(server));
+    expect(r.state.importedFrom).toEqual(marker);
+    expect(parseCache(serializeCache(r.state, r.data)).importedFrom).toEqual(marker);
+  });
+});
+
+describe("finishImportRetry", () => {
+  const marker: ImportMarker = { vaultModifiedMs: 1, vaultSize: 1, at: "2026-12-12T00:00:00.000Z", retireIds: [LEGACY_A, LEGACY_B], skipped: 0 };
+
+  it("stays partial while the merged records are not all on the server", async () => {
+    const retire = vi.fn(async () => {});
+    expect(await finishImportRetry(marker, { sync: async () => ({ clean: false }), retire })).toBe("partial");
+    expect(retire).not.toHaveBeenCalled();
+  });
+
+  it("retires exactly the converted legacy files once everything synced", async () => {
+    const retire = vi.fn(async (_ids: string[]) => {});
+    expect(await finishImportRetry(marker, { sync: async () => ({ clean: true }), retire })).toBe("done");
+    expect(retire).toHaveBeenCalledWith([LEGACY_A, LEGACY_B]);
+  });
+
+  it("keeps the local vault when attachments were left out", async () => {
+    const retire = vi.fn(async () => {});
+    expect(await finishImportRetry({ ...marker, skipped: 2 }, { sync: async () => ({ clean: true }), retire })).toBe("keptLocal");
+    expect(retire).not.toHaveBeenCalled();
   });
 });

@@ -416,6 +416,7 @@ export const en: Dictionary = {
     move: {
       converting: "Preparing attachments…",
       failed: "The move failed; your local vault is unchanged.",
+      importFailed: "The import failed; your account and your local vault are unchanged",
       keptLocal: "Some attachments couldn't be moved, so the local vault file was not deleted.",
       partial: "The move didn't finish, try again",
       partialDesc: "Part of your records reached the server. The local vault file is not deleted until the move finishes.",
@@ -639,6 +640,11 @@ export const en: Dictionary = {
         title: "Recovery kit",
       },
       leftovers: {
+        imported: "This local vault was moved into the account, but the move didn't finish. Don't import it again (items would be duplicated); complete it instead.",
+        importedKept: "This local vault was moved into the account; the file was kept because some attachments couldn't be moved. You can keep it aside.",
+        retry: "Try again (complete the move)",
+        retryDone: "The move is complete; the local vault was removed",
+        retryPartial: "Some items still haven't reached the server. Try again in a moment.",
         accountReplaced: "Another account's file",
         delete: "Delete",
         deleteConfirm: "{name} will be deleted permanently. This file exists only on this computer and can't be brought back.",
@@ -671,8 +677,8 @@ export const en: Dictionary = {
       retry: "Try again",
       signOut: {
         anyway: "Sign out anyway",
-        anywayConfirm_one: "{count} item never reached the server and will be deleted from this computer when you sign out. That's fine if you exported it. Sign out anyway?",
-        anywayConfirm_other: "{count} items never reached the server and will be deleted from this computer when you sign out. That's fine if you exported them. Sign out anyway?",
+        anywayConfirm_one: "{count} item can't be synced: either it never reached the server, or its copy on the server can't be opened on this device. Signing out deletes this computer's copy. That's fine if you exported it. Sign out anyway?",
+        anywayConfirm_other: "{count} items can't be synced: either they never reached the server, or their copies on the server can't be opened on this device. Signing out deletes this computer's copies. That's fine if you exported them. Sign out anyway?",
         blockedTitle: "There are unsynced changes",
         blocked_one: "{count} change hasn't reached the server yet. Signing out would lose it. Sync first, or export a backup.",
         blocked_other: "{count} changes haven't reached the server yet. Signing out would lose them. Sync first, or export a backup.",

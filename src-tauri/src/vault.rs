@@ -105,6 +105,10 @@ pub struct VaultStatus {
     /// `"account"` if `account.keyra` exists (it wins over a local vault), else
     /// `"local"` if `vault.keyra` exists, else `"none"`.
     mode: &'static str,
+    /// Size and modification time (ms) of `vault.keyra`, identifying the file an account
+    /// import came from (`importedFrom` in the account cache). `None` without the file.
+    size: Option<u64>,
+    modified_ms: Option<u64>,
 }
 
 /// The session if it is a local one: `vault_locked` without a session, `wrong_mode` in account mode.
@@ -273,11 +277,15 @@ pub fn vault_status(app: AppHandle, state: State<VaultState>) -> Result<VaultSta
     } else {
         "none"
     };
+    let meta = fs::metadata(&path).ok().filter(|m| m.is_file());
+    let modified_ms = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     Ok(VaultStatus {
         exists,
         unlocked: state.0.lock().unwrap().is_some(),
         path: path.to_string_lossy().into_owned(),
         mode,
+        size: meta.as_ref().map(|m| m.len()),
+        modified_ms,
     })
 }
 
