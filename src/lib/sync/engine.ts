@@ -1,0 +1,481 @@
+/**
+ * The sync engine (PROTOCOL.md section 6, API.md "Sync"). Pure with respect to the
+ * `Transport`: encryption and HTTP live behind it (`createTransport` in transport.ts; tests
+ * use fakeServer.ts). `sync` returns the new cache state and vault; the caller persists them.
+ *
+ * Model: `synced[key]` is the server record this device last saw for `kind:id` (revision and
+ * canonical plain, `null` = tombstone). A key is dirty when the local canonical plain differs
+ * from it (absent locally = a local delete). Clean keys take the server's version; dirty keys
+ * that the server changed meanwhile go through `resolve` and the result is pushed with
+ * `baseRevision` = the server's revision.
+ *
+ * Crash safety: `synced` only records what the server accepted. If the caller loses the
+ * returned state after a push, the next run pulls those records, sees equal content, and
+ * converges without pushing or duplicating anything.
+ */
+import type { RemoteAttachment } from "../api";
+import type { VaultData } from "../types";
+import { resolve, type Side } from "./merge";
+import { canonicalJson, join, PREFS_ID, split, type PlainRecord, type RecordKind } from "./records";
+
+export type SyncedEntry = { revision: number; plain: string | null };
+
+export interface CacheState {
+  v: 1;
+  data: VaultData;
+  cursor: number;
+  synced: Record<string, SyncedEntry>;
+  /** Attachment ids added on this device and not uploaded yet. */
+  pendingUploads: string[];
+}
+
+export interface WireRecord {
+  id: string;
+  type: RecordKind;
+  revision: number;
+  seq: number;
+  deleted: boolean;
+  keyId: null;
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface Change {
+  id: string;
+  type: RecordKind;
+  baseRevision: number;
+  deleted: boolean;
+  keyId: null;
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface PullResponse {
+  seq: number;
+  fullResync: boolean;
+  hasMore: boolean;
+  records: WireRecord[];
+}
+
+export interface PushResponse {
+  seq: number;
+  accepted: { id: string; revision: number; seq: number }[];
+  conflicts: WireRecord[];
+}
+
+export interface EncBlob {
+  nonce: string;
+  ciphertext: string;
+}
+
+export interface Transport {
+  pull(since: number, resume: boolean): Promise<PullResponse>;
+  push(changes: Change[]): Promise<PushResponse>;
+  /** At most 1000 records per call. */
+  seal(recs: PlainRecord[]): Promise<EncBlob[]>;
+  /** One slot per input (at most 1000): the plain JSON, or an Error (`decrypt_failed`). */
+  open(recs: WireRecord[]): Promise<(string | Error)[]>;
+  uploadAttachment(id: string): Promise<void>;
+  removeAttachment(id: string): Promise<void>;
+  listAttachments(): Promise<RemoteAttachment[]>;
+}
+
+export interface SyncReport {
+  /** Pulled records that changed this device's view of the server. */
+  pulled: number;
+  /** Accepted changes. */
+  pushed: number;
+  conflicts: number;
+  /** `decrypt_failed:<id>`, `invalid_record:<id>`, `too_large:<id>`, `attachment_failed:<id>`, `type_mismatch:<id>`. */
+  skipped: string[];
+  /** The run stopped before pull and push were both empty (round cap or `error`). */
+  incomplete: boolean;
+  /** The transport error that stopped the run; the returned state still holds the progress made. */
+  error?: string;
+}
+
+export interface SyncResult {
+  state: CacheState;
+  data: VaultData;
+  report: SyncReport;
+}
+
+export interface SyncOptions {
+  /** Clock for orphan reconcile (ms). */
+  now?: () => number;
+}
+
+export const MAX_CHANGES = 500;
+export const MAX_BATCH_BYTES = 3.5 * 1024 * 1024;
+export const MAX_CIPHERTEXT_BYTES = 1024 * 1024;
+export const MAX_ROUNDS = 5;
+export const ORPHAN_AGE_MS = 24 * 60 * 60 * 1000;
+const CRYPTO_BATCH = 1000;
+const EPOCH = new Date(0).toISOString();
+const PREFS_KEY = `prefs:${PREFS_ID}`;
+
+const keyOf = (kind: RecordKind, id: string) => `${kind}:${id}`;
+
+/**
+ * The local records. Prefs that were never synced on this device get `updatedAt` = epoch, so
+ * a joining device's defaults lose to the server's prefs instead of overwriting them.
+ */
+function localRecords(synced: Record<string, SyncedEntry>, data: VaultData): Map<string, PlainRecord> {
+  const prev = new Map<string, string>();
+  for (const [k, e] of Object.entries(synced)) if (e.plain !== null) prev.set(k, e.plain);
+  const recs = split(data, prev);
+  if (!synced[PREFS_KEY] || synced[PREFS_KEY].plain === null) {
+    const p = recs.get(PREFS_KEY)!;
+    recs.set(PREFS_KEY, { ...p, plain: canonicalJson({ ...JSON.parse(p.plain), updatedAt: EPOCH }) });
+  }
+  return recs;
+}
+
+function dirty(key: string, local: PlainRecord | undefined, synced: Record<string, SyncedEntry>): boolean {
+  const e = synced[key];
+  const lp = local?.plain ?? null;
+  return e ? lp !== e.plain : lp !== null;
+}
+
+/** True when any record differs from what the server last confirmed, or an upload is pending (sign-out guard). */
+export function hasUnsynced(state: CacheState, data: VaultData): boolean {
+  if (state.pendingUploads.length > 0) return true;
+  const cur = localRecords(state.synced, data);
+  for (const k of new Set([...cur.keys(), ...Object.keys(state.synced)])) if (dirty(k, cur.get(k), state.synced)) return true;
+  return false;
+}
+
+/** Attachment ids referenced by an item record's plain JSON. */
+function attachmentIds(plain: string | null | undefined): string[] {
+  if (!plain) return [];
+  try {
+    const v = JSON.parse(plain) as { attachments?: { id?: unknown }[] };
+    return Array.isArray(v.attachments) ? v.attachments.map((a) => a?.id).filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Canonical JSON of a plain that must be a JSON object, or null. */
+function canonicalObject(plain: string): string | null {
+  try {
+    const v: unknown = JSON.parse(plain);
+    return v && typeof v === "object" && !Array.isArray(v) ? canonicalJson(v) : null;
+  } catch {
+    return null;
+  }
+}
+
+function b64Len(s: string): number {
+  return Math.floor((s.length * 3) / 4) - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
+}
+
+function errorCode(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : "unknown";
+}
+
+async function inChunks<T, R>(xs: T[], f: (chunk: T[]) => Promise<R[]>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < xs.length; i += CRYPTO_BATCH) {
+    const chunk = xs.slice(i, i + CRYPTO_BATCH);
+    const res = await f(chunk);
+    if (res.length !== chunk.length) throw new Error("crypto_result_mismatch");
+    out.push(...res);
+  }
+  return out;
+}
+
+let running: Promise<SyncResult> | null = null;
+
+/** Runs one sync. A call while another runs joins it (same promise, its arguments are ignored). */
+export function sync(state: CacheState, local: VaultData, t: Transport, opts: SyncOptions = {}): Promise<SyncResult> {
+  if (running) return running;
+  const p = run(state, local, t, opts).finally(() => {
+    if (running === p) running = null;
+  });
+  running = p;
+  return p;
+}
+
+async function run(state: CacheState, local: VaultData, t: Transport, opts: SyncOptions): Promise<SyncResult> {
+  const synced: Record<string, SyncedEntry> = { ...state.synced };
+  const cur = localRecords(synced, local);
+  const pending = new Set(state.pendingUploads);
+  let cursor = state.cursor;
+  const report: SyncReport = { pulled: 0, pushed: 0, conflicts: 0, skipped: [], incomplete: false };
+  const skipped = new Set<string>();
+  /** Keys not pushed during this run (undecryptable server copy, too large, attachment upload failed). */
+  const blocked = new Set<string>();
+  let undecryptable = false;
+  const skip = (key: string, reason: string, id: string) => {
+    blocked.add(key);
+    skipped.add(`${reason}:${id}`);
+  };
+
+  const setSynced = (key: string, revision: number, plain: string | null) => {
+    // Revision 0 (the synthetic tombstone) means the server holds nothing for the id.
+    if (revision === 0 && plain === null) delete synced[key];
+    else synced[key] = { revision, plain };
+  };
+  const setLocal = (key: string, kind: RecordKind, id: string, plain: string | null) => {
+    if (plain === null) cur.delete(key);
+    else cur.set(key, { kind, id, plain });
+  };
+
+  /**
+   * Applies the server's copy of a record (pulled, or returned as a push conflict). Returns
+   * "conflict" when a local edit met a different server version, "pulled" when this device's
+   * view of the server changed otherwise, "none" for an echo of what it already had.
+   */
+  const applyServer = (key: string, kind: RecordKind, id: string, revision: number, server: Side): "conflict" | "pulled" | "none" => {
+    const e = synced[key];
+    const lp = cur.get(key)?.plain ?? null;
+    const sp = server.deleted ? null : server.plain;
+    if (!dirty(key, cur.get(key), synced)) {
+      const seen = !!e && e.revision === revision && e.plain === sp;
+      setSynced(key, revision, sp);
+      setLocal(key, kind, id, sp);
+      return seen ? "none" : "pulled";
+    }
+    // Dirty, but the server still has the revision this edit is based on: the edit stands.
+    if (e && e.revision === revision && revision > 0) return "none";
+    const res = resolve(kind, lp === null ? { deleted: true } : { deleted: false, plain: lp }, server);
+    setSynced(key, revision, sp);
+    setLocal(key, kind, id, res.plain ?? null);
+    // First contact (no synced entry, e.g. a joining device) is a merge, not a conflict.
+    return e && lp !== sp ? "conflict" : "pulled";
+  };
+  const count = (r: "conflict" | "pulled" | "none") => {
+    if (r === "conflict") report.conflicts++;
+    else if (r === "pulled") report.pulled++;
+  };
+
+  /** Opens live wire records; undecryptable ones are reported and left out. */
+  const openAll = async (recs: WireRecord[]): Promise<Map<WireRecord, Side>> => {
+    const sides = new Map<WireRecord, Side>();
+    const live = recs.filter((r) => !r.deleted);
+    const opened = await inChunks(live, (c) => t.open(c));
+    live.forEach((r, i) => {
+      const o = opened[i];
+      if (typeof o !== "string") {
+        undecryptable = true;
+        skip(keyOf(r.type, r.id), "decrypt_failed", r.id);
+        return;
+      }
+      // Canonical, so it compares equal to this device's own `split` output.
+      const plain = canonicalObject(o);
+      if (plain === null) {
+        undecryptable = true;
+        skip(keyOf(r.type, r.id), "invalid_record", r.id);
+        return;
+      }
+      sides.set(r, { deleted: false, plain });
+    });
+    for (const r of recs) if (r.deleted) sides.set(r, { deleted: true });
+    return sides;
+  };
+
+  const pull = async (): Promise<void> => {
+    let since = cursor;
+    let full = false;
+    const got = new Map<string, WireRecord>();
+    for (;;) {
+      const page = await t.pull(since, full);
+      if (page.fullResync) {
+        // A (re)started full resync: the union of its pages replaces what came before.
+        got.clear();
+        full = true;
+      }
+      for (const r of page.records) got.set(keyOf(r.type, r.id), r);
+      since = page.seq;
+      if (!page.hasMore) break;
+    }
+    const sides = await openAll([...got.values()]);
+    for (const [key, r] of got) {
+      const side = sides.get(r);
+      if (side) count(applyServer(key, r.type, r.id, r.revision, side));
+    }
+    if (full) {
+      // Records the server no longer lists are gone, unless edited locally (pushed, and the
+      // server answers with its tombstone or a synthetic revision-0 one: the edit wins).
+      for (const key of Object.keys(synced)) {
+        if (got.has(key) || blocked.has(key)) continue;
+        const local = cur.get(key);
+        if (local && dirty(key, local, synced)) continue;
+        delete synced[key];
+        cur.delete(key);
+      }
+    }
+    cursor = since;
+  };
+
+  /** Pushes every dirty key; returns whether another round is needed. */
+  const push = async (): Promise<boolean> => {
+    type Out = { key: string; kind: RecordKind; id: string; plain: string | null; base: number };
+    const outs: Out[] = [];
+    for (const key of new Set([...cur.keys(), ...Object.keys(synced)])) {
+      if (blocked.has(key)) continue;
+      const local = cur.get(key);
+      if (!dirty(key, local, synced)) continue;
+      const [kind, id] = local ? [local.kind, local.id] : (splitKey(key) as [RecordKind, string]);
+      outs.push({ key, kind, id, plain: local?.plain ?? null, base: synced[key]?.revision ?? 0 });
+    }
+
+    // Attachments: upload every pending one still referenced; items using a failed one wait.
+    const referenced = new Set<string>();
+    for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) referenced.add(a);
+    for (const id of [...pending]) if (!referenced.has(id)) pending.delete(id);
+    const failed = new Set<string>();
+    const needed = new Set<string>();
+    for (const o of outs) if (o.kind === "item") for (const a of attachmentIds(o.plain)) if (pending.has(a)) needed.add(a);
+    for (const id of needed) {
+      try {
+        await t.uploadAttachment(id);
+        pending.delete(id);
+      } catch {
+        failed.add(id);
+      }
+    }
+    const ready = outs.filter((o) => {
+      if (o.kind === "item" && attachmentIds(o.plain).some((a) => failed.has(a))) {
+        skip(o.key, "attachment_failed", o.id);
+        return false;
+      }
+      return true;
+    });
+    if (ready.length === 0) return false;
+
+    const live = ready.filter((o) => o.plain !== null);
+    const sealed = await inChunks(live, (c) => t.seal(c.map((o) => ({ kind: o.kind, id: o.id, plain: o.plain! }))));
+    const blobs = new Map<Out, EncBlob>();
+    live.forEach((o, i) => blobs.set(o, sealed[i]));
+
+    const changes: { out: Out; change: Change }[] = [];
+    for (const o of ready) {
+      const blob = blobs.get(o);
+      if (blob && b64Len(blob.ciphertext) > MAX_CIPHERTEXT_BYTES) {
+        skip(o.key, "too_large", o.id);
+        continue;
+      }
+      changes.push({
+        out: o,
+        change: { id: o.id, type: o.kind, baseRevision: o.base, deleted: !blob, keyId: null, nonce: blob?.nonce ?? "", ciphertext: blob?.ciphertext ?? "" },
+      });
+    }
+    if (changes.length === 0) return false;
+
+    // Batches of at most 500 changes and 3.5 MB of JSON (`{"changes":[...]}`).
+    const batches: (typeof changes)[] = [];
+    const EMPTY = JSON.stringify({ changes: [] }).length;
+    let batch: typeof changes = [];
+    let bytes = EMPTY;
+    for (const c of changes) {
+      const size = JSON.stringify(c.change).length;
+      const extra = batch.length > 0 ? size + 1 : size;
+      if (batch.length > 0 && (batch.length >= MAX_CHANGES || bytes + extra > MAX_BATCH_BYTES)) {
+        batches.push(batch);
+        batch = [];
+        bytes = EMPTY;
+      }
+      bytes += batch.length > 0 ? size + 1 : size;
+      batch.push(c);
+    }
+    if (batch.length > 0) batches.push(batch);
+
+    let again = false;
+    const removed = new Set<string>();
+    for (const b of batches) {
+      const byId = new Map(b.map((c) => [c.out.id, c.out]));
+      const res = await t.push(b.map((c) => c.change));
+      for (const a of res.accepted) {
+        const o = byId.get(a.id);
+        if (!o) continue;
+        const before = synced[o.key]?.plain ?? null;
+        setSynced(o.key, a.revision, o.plain);
+        report.pushed++;
+        if (o.kind === "item") {
+          const now = new Set(attachmentIds(o.plain));
+          for (const id of attachmentIds(before)) if (!now.has(id)) removed.add(id);
+        }
+      }
+      // Every seq between the cursor and the new one is ours: no need to pull them back.
+      if (res.accepted.length > 0 && res.seq === cursor + res.accepted.length) cursor = res.seq;
+      else if (res.accepted.length > 0) again = true;
+
+      const conflicts = res.conflicts.filter((r) => {
+        const o = byId.get(r.id);
+        if (!o) return false;
+        if (r.type !== o.kind) {
+          skip(o.key, "type_mismatch", o.id);
+          return false;
+        }
+        return true;
+      });
+      if (conflicts.length > 0) {
+        again = true;
+        const sides = await openAll(conflicts);
+        for (const r of conflicts) {
+          const side = sides.get(r);
+          const o = byId.get(r.id)!;
+          if (side) count(applyServer(o.key, o.kind, o.id, r.revision, side));
+        }
+      }
+    }
+
+    // Attachments dropped by accepted item changes; failures are left to orphan reconcile.
+    const still = new Set(pending);
+    for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) still.add(a);
+    for (const id of removed) {
+      if (still.has(id)) continue;
+      try {
+        await t.removeAttachment(id);
+      } catch {
+        /* orphan reconcile retries */
+      }
+    }
+    return again;
+  };
+
+  let clean = false;
+  try {
+    for (let round = 0; round < MAX_ROUNDS; round++) {
+      await pull();
+      if (!(await push())) {
+        clean = true;
+        break;
+      }
+    }
+  } catch (e) {
+    report.error = errorCode(e);
+  }
+  report.incomplete = !clean;
+
+  // Orphan reconcile (API.md): only after a complete, clean run in which every record opened.
+  if (clean && !undecryptable) {
+    try {
+      const refs = new Set(pending);
+      for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) refs.add(a);
+      const now = (opts.now ?? Date.now)();
+      for (const a of await t.listAttachments()) {
+        const created = Date.parse(a.createdAt);
+        if (refs.has(a.id) || !(now - created > ORPHAN_AGE_MS)) continue;
+        try {
+          await t.removeAttachment(a.id);
+        } catch {
+          /* next run */
+        }
+      }
+    } catch {
+      /* next run */
+    }
+  }
+
+  report.skipped = [...skipped];
+  const data = join(cur.values(), local);
+  return { state: { v: 1, data, cursor, synced, pendingUploads: [...pending] }, data, report };
+}
+
+function splitKey(key: string): [string, string] {
+  const i = key.indexOf(":");
+  return [key.slice(0, i), key.slice(i + 1)];
+}
