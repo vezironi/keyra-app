@@ -201,6 +201,38 @@ export interface MoveResult {
   pushed: boolean;
   /** `failed` with `keepAccount`: the pre-import cache was written back (account and local vault unchanged). */
   restored?: boolean;
+  /**
+   * `failed` with `keepAccount`, but writing the pre-import cache back failed: nothing was
+   * pushed, the merged cache (with its `importedFrom` marker) stays on disk. Reported as
+   * `partial` with `pushed: false`, so a retry completes it instead of importing again.
+   */
+  restoreFailed?: boolean;
+}
+
+/** What `vault_status` reports about `vault.keyra`. */
+export interface VaultFileInfo {
+  exists: boolean;
+  size?: number | null;
+  modifiedMs?: number | null;
+}
+
+/**
+ * Whether `vault.keyra` is the file an import came from: size and modification time are
+ * both known on both sides and equal. Anything unknown is "not the same", so a different
+ * or unidentifiable file is offered as a normal import and never retired by a retry.
+ */
+export function sameVault(marker: ImportMarker | undefined, file: VaultFileInfo): boolean {
+  if (!marker || !file.exists) return false;
+  const known = (v: number | null | undefined): v is number => typeof v === "number" && Number.isFinite(v);
+  if (!known(marker.vaultSize) || !known(marker.vaultModifiedMs) || !known(file.size) || !known(file.modifiedMs)) return false;
+  return marker.vaultSize === file.size && marker.vaultModifiedMs === file.modifiedMs;
+}
+
+/** The state without its import marker (the import was completed or set aside). */
+export function withoutImport(state: CacheState): CacheState {
+  if (!state.importedFrom) return state;
+  const { importedFrom: _gone, ...rest } = state;
+  return rest;
 }
 
 export interface JoinOptions {
@@ -234,7 +266,8 @@ export async function finishMove(prepared: PreparedVault, state: CacheState, dat
   if (prepared.skipped.length > 0) return { ...base, outcome, keptLocal: true };
   try {
     await deps.retire(prepared.retireIds);
-    return { ...base, outcome };
+    // Retired: nothing left to complete.
+    return { ...base, state: withoutImport(base.state), outcome };
   } catch (e) {
     return { ...base, outcome, keptLocal: true, retireError: typeof e === "string" ? e : "unknown" };
   }
@@ -281,17 +314,22 @@ export async function joinLocalVault(prepared: PreparedVault, remoteState: Cache
   const data = importIntoAccount(prepared.data, remote);
   const state: CacheState = { ...remoteState, data, pendingUploads: [...new Set([...remoteState.pendingUploads, ...prepared.uploadIds])], ...(opts.marker ? { importedFrom: opts.marker } : {}) };
   // Nothing reached the server: put the account back exactly as it was before the merge.
-  const restore = () => deps.save(serializeCache(remoteState, remote));
+  let restoreError: unknown;
+  const restore = async () => {
+    try {
+      await deps.save(serializeCache(remoteState, remote));
+    } catch (e) {
+      restoreError = e;
+      throw e;
+    }
+  };
   try {
     const res = await finishMove(prepared, state, data, opts.keepAccount ? { ...deps, forget: restore } : deps);
     if (res.outcome === "failed" && opts.keepAccount) return { ...res, state: remoteState, data: remote, restored: true };
-    // Retired: nothing left to complete.
-    if (res.outcome === "done" && !res.keptLocal && res.state.importedFrom) {
-      const { importedFrom: _done, ...state } = res.state;
-      return { ...res, state };
-    }
     return res;
   } catch (e) {
+    // Nothing was pushed (a failed run), only the write-back failed: the merged cache is on disk.
+    if (restoreError !== undefined) return { outcome: "partial", state, data, error: typeof e === "string" ? e : "unknown", pushed: false, restoreFailed: true };
     return { outcome: "partial", state, data, error: typeof e === "string" ? e : "unknown", pushed: true };
   }
 }
@@ -300,12 +338,18 @@ export async function joinLocalVault(prepared: PreparedVault, remoteState: Cache
  * Settings retry of an import that ended `partial` ("Tekrar dene"): the merged records (with
  * the ids the first attempt gave them) are already in the account cache, so this only syncs
  * (`deps.sync`, the store's run: `clean` when nothing is unsynced, pending or skipped) and then
- * retires the local vault as `finishMove` would. Never imports again.
+ * retires the local vault as `finishMove` would. Never imports again. `stillSame` re-reads
+ * `vault_status` right before retiring: if `vault.keyra` is no longer (or not provably) the
+ * imported file, it is left alone (`changed`).
  */
-export async function finishImportRetry(marker: ImportMarker, deps: { sync: () => Promise<{ clean: boolean }>; retire: (legacyIds: string[]) => Promise<void> }): Promise<"done" | "partial" | "keptLocal"> {
+export async function finishImportRetry(
+  marker: ImportMarker,
+  deps: { sync: () => Promise<{ clean: boolean }>; stillSame: () => Promise<boolean>; retire: (legacyIds: string[]) => Promise<void> },
+): Promise<"done" | "partial" | "keptLocal" | "changed"> {
   const { clean } = await deps.sync();
   if (!clean) return "partial";
   if (marker.skipped > 0) return "keptLocal";
+  if (!(await deps.stillSame())) return "changed";
   await deps.retire(marker.retireIds);
   return "done";
 }

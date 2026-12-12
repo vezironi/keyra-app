@@ -108,6 +108,8 @@ pub struct VaultStatus {
     /// Size and modification time (ms) of `vault.keyra`, identifying the file an account
     /// import came from (`importedFrom` in the account cache). `None` without the file.
     size: Option<u64>,
+    /// Wire name `modifiedMs` (the TS `VaultStatus`); the other fields keep their names.
+    #[serde(rename = "modifiedMs")]
     modified_ms: Option<u64>,
 }
 
@@ -598,6 +600,18 @@ mod tests {
 
     fn state_with(session: Option<Session>) -> VaultState {
         VaultState(Mutex::new(session))
+    }
+
+    #[test]
+    fn vault_status_sends_modified_ms_in_camel_case() {
+        let status = VaultStatus { exists: true, unlocked: false, path: "p".into(), mode: "account", size: Some(3), modified_ms: Some(42) };
+        let v = serde_json::to_value(&status).unwrap();
+        assert_eq!(v["modifiedMs"], 42);
+        assert_eq!(v["size"], 3);
+        assert!(v.get("modified_ms").is_none());
+        // The other fields keep their names.
+        assert_eq!(v["exists"], true);
+        assert_eq!(v["mode"], "account");
     }
 
     #[test]

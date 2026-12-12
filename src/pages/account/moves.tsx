@@ -134,7 +134,7 @@ export function MoveOutcomeView({
       </FlowCard>
     );
   return (
-    <FlowCard title={t("onboard.move.partial")} description={t("onboard.move.partialDesc")} onSubmit={retry}>
+    <FlowCard title={t("onboard.move.partial")} description={current.restoreFailed ? t("onboard.move.restoreFailedDesc") : t("onboard.move.partialDesc")} onSubmit={retry}>
       {current.error && <ErrorText error={current.error} />}
       <ErrorText error={error} />
       <SubmitButton busy={busy}>{t("onboard.move.retry")}</SubmitButton>

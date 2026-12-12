@@ -6,6 +6,7 @@ import type { ImportMarker } from "@/lib/sync/engine";
 import { needsRelogin, useVault } from "@/lib/store";
 import { isDemo } from "@/lib/demo";
 import { BUY_ME_A_COFFEE_URL } from "@/lib/links";
+import { sameVault } from "@/lib/account/link";
 import { cn, formatBytes, relativeSince } from "@/lib/format";
 import { openExternal } from "@/pages/vault/ItemDetail";
 import { getLocale, t } from "@/i18n";
@@ -514,7 +515,7 @@ function CancelDeletionModal({ onClose, onDone }: { onClose: () => void; onDone:
  * files (delete). Shown only when there is something.
  */
 function Leftovers() {
-  const { toast, importLocal, pendingImport, finishImport } = useVault();
+  const { toast, importLocal, pendingImport, finishImport, clearImport } = useVault();
   const [vaultHere, setVaultHere] = useState(false);
   /** The leftover vault is the one a partial import already merged (offer completing it, never a re-import). */
   const [imported, setImported] = useState<ImportMarker | null>(null);
@@ -528,9 +529,9 @@ function Leftovers() {
     const [s, list] = await Promise.all([api.status().catch(() => null), api.account.leftovers().catch(() => [] as Leftover[])]);
     setVaultHere(!!s?.exists);
     const m = pendingImport();
-    const same = (a: number | null | undefined, b: number | null | undefined) => a == null || b == null || a === b;
-    // An unknown size or time counts as the same file: a duplicate import is the worse mistake.
-    setImported(m && s?.exists && same(m.vaultModifiedMs, s.modifiedMs) && same(m.vaultSize, s.size) ? m : null);
+    // Only a provably identical file is "already imported" (retry, which retires it); a
+    // different or unidentifiable one is offered as a normal import.
+    setImported(m && s && sameVault(m, s) ? m : null);
     setFiles([...list].sort((a, b) => a.name.localeCompare(b.name)));
   }, [pendingImport]);
 
@@ -544,6 +545,7 @@ function Leftovers() {
       const res = await finishImport();
       if (res === "done") toast(t("settings.account.leftovers.retryDone"), "success");
       else if (res === "partial") toast(t("settings.account.leftovers.retryPartial"), "error");
+      else if (res === "changed") toast(t("settings.account.leftovers.retryChanged"), "error");
       await load();
     } catch (e) {
       toast(errorMessage(e), "error");
@@ -556,6 +558,8 @@ function Leftovers() {
     setBusy(true);
     try {
       const path = await api.vaultKeepAside();
+      // The file is no longer at vault.keyra: nothing left to complete.
+      await clearImport();
       toast(t("settings.account.leftovers.keptAside", { path }), "success");
       await load();
     } catch (e) {

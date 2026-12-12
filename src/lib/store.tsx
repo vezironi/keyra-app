@@ -3,7 +3,7 @@ import { writeText, clear } from "@tauri-apps/plugin-clipboard-manager";
 import type { Page, VaultData, VaultFilter } from "./types";
 import { api, errorMessage, isTauri } from "./api";
 import { applyRemovals, rebase, sync as runEngine, type CacheState, type ImportMarker, type SyncResult, type Transport } from "./sync/engine";
-import { finishImportRetry } from "./account/link";
+import { finishImportRetry, sameVault, withoutImport } from "./account/link";
 import { createScheduler, type RunOutcome, type Scheduler } from "./sync/schedule";
 import { createTransport } from "./sync/transport";
 import { serializeCache } from "./sync/cache";
@@ -120,7 +120,9 @@ interface VaultContextValue {
    * Completes that import without importing again: syncs, and once nothing is unsynced,
    * pending or skipped, retires the local vault (unless attachments were left out).
    */
-  finishImport: () => Promise<"done" | "partial" | "keptLocal">;
+  finishImport: () => Promise<"done" | "partial" | "keptLocal" | "changed">;
+  /** Drops that marker (the leftover vault was set aside, or is gone). */
+  clearImport: () => Promise<void>;
 }
 
 export type AccountFlow = "signup" | "signin";
@@ -528,14 +530,21 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
         const clean = !!st && settled.current === "idle" && issuesRef.current.length === 0 && !signOutCheck(st, dataRef.current, []).blocked;
         return { clean };
       },
+      // Re-read right before retiring: only the very file that was imported is ever deleted.
+      stillSame: async () => sameVault(marker, await api.status()),
       retire: (ids) => api.vaultRetire(ids),
     });
     if (res === "done" && cacheState.current) {
-      const { importedFrom: _done, ...st } = cacheState.current;
-      cacheState.current = st;
+      cacheState.current = withoutImport(cacheState.current);
       await write(dataRef.current);
     }
     return res;
+  }, [write]);
+
+  const clearImport = useCallback(async () => {
+    if (!cacheState.current?.importedFrom) return;
+    cacheState.current = withoutImport(cacheState.current);
+    await write(dataRef.current);
   }, [write]);
 
   const saveNow = useCallback(async () => {
@@ -618,7 +627,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut
 
   return (
     <VaultContext.Provider
-      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, signOut, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow, importLocal, pendingImport, finishImport }}
+      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, signOut, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow, importLocal, pendingImport, finishImport, clearImport }}
     >
       {children}
     </VaultContext.Provider>

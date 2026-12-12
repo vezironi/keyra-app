@@ -6,7 +6,7 @@ import { join, normalizeIds, split } from "../sync/records";
 import { sync as runEngine, type CacheState } from "../sync/engine";
 import { freshCache, parseCache, serializeCache } from "../sync/cache";
 import { FakeServer, fakeTransport, fromB64 } from "../sync/fakeServer";
-import { classify, finishImportRetry, finishLink, importIntoAccount, joinLocalVault, type ImportMarker, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
+import { classify, finishImportRetry, finishLink, finishMove, sameVault, withoutImport, importIntoAccount, joinLocalVault, type ImportMarker, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LEGACY_A = "0123456789abcdef0123456789abcdef";
@@ -444,19 +444,81 @@ describe("finishImportRetry", () => {
 
   it("stays partial while the merged records are not all on the server", async () => {
     const retire = vi.fn(async () => {});
-    expect(await finishImportRetry(marker, { sync: async () => ({ clean: false }), retire })).toBe("partial");
+    expect(await finishImportRetry(marker, { sync: async () => ({ clean: false }), stillSame: async () => true, retire })).toBe("partial");
     expect(retire).not.toHaveBeenCalled();
   });
 
   it("retires exactly the converted legacy files once everything synced", async () => {
     const retire = vi.fn(async (_ids: string[]) => {});
-    expect(await finishImportRetry(marker, { sync: async () => ({ clean: true }), retire })).toBe("done");
+    expect(await finishImportRetry(marker, { sync: async () => ({ clean: true }), stillSame: async () => true, retire })).toBe("done");
     expect(retire).toHaveBeenCalledWith([LEGACY_A, LEGACY_B]);
   });
 
   it("keeps the local vault when attachments were left out", async () => {
     const retire = vi.fn(async () => {});
-    expect(await finishImportRetry({ ...marker, skipped: 2 }, { sync: async () => ({ clean: true }), retire })).toBe("keptLocal");
+    expect(await finishImportRetry({ ...marker, skipped: 2 }, { sync: async () => ({ clean: true }), stillSame: async () => true, retire })).toBe("keptLocal");
     expect(retire).not.toHaveBeenCalled();
+  });
+});
+
+describe("strict vault identity for the import retry", () => {
+  const marker: ImportMarker = { vaultModifiedMs: 1765500000000, vaultSize: 1234, at: "2026-12-12T00:00:00.000Z", retireIds: [LEGACY_A], skipped: 0 };
+
+  it("is the same vault only when size and time are both known and equal", () => {
+    expect(sameVault(marker, { exists: true, size: 1234, modifiedMs: 1765500000000 })).toBe(true);
+    expect(sameVault(marker, { exists: true, size: 1234, modifiedMs: 1765500000001 })).toBe(false);
+    expect(sameVault(marker, { exists: true, size: 1235, modifiedMs: 1765500000000 })).toBe(false);
+    // Unknown on either side is never "the same": a normal import is offered, never a retire.
+    expect(sameVault(marker, { exists: true, size: 1234, modifiedMs: null })).toBe(false);
+    expect(sameVault(marker, { exists: true, size: 1234 })).toBe(false);
+    expect(sameVault({ ...marker, vaultModifiedMs: null }, { exists: true, size: 1234, modifiedMs: 1765500000000 })).toBe(false);
+    expect(sameVault(marker, { exists: false, size: 1234, modifiedMs: 1765500000000 })).toBe(false);
+    expect(sameVault(undefined, { exists: true, size: 1234, modifiedMs: 1765500000000 })).toBe(false);
+  });
+
+  it("re-checks the file right before retiring and never retires a different one", async () => {
+    const retire = vi.fn(async () => {});
+    const order: string[] = [];
+    const res = await finishImportRetry(marker, {
+      sync: async () => (order.push("sync"), { clean: true }),
+      stillSame: async () => (order.push("check"), false),
+      retire,
+    });
+    expect(res).toBe("changed");
+    expect(order).toEqual(["sync", "check"]);
+    expect(retire).not.toHaveBeenCalled();
+  });
+
+  it("clears the marker on a successful retire (finishMove) and with withoutImport", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const p = await prepareLocalVault({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })) }, async () => ({ converted: [], skipped: [] }));
+    const st: CacheState = { ...freshCache(p.data), importedFrom: marker };
+    const res = await finishMove(p, st, p.data, f.deps);
+    expect(res.outcome).toBe("done");
+    expect(f.retired).toEqual([]);
+    expect(res.state.importedFrom).toBeUndefined();
+    expect(withoutImport(st).importedFrom).toBeUndefined();
+    expect(withoutImport(st).cursor).toBe(st.cursor);
+  });
+
+  it("a restore that fails is reported as such, not as a push, and keeps the marker", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const pulled = await runEngine(freshCache(), migrate({}), fakeTransport(server));
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
+    let saves = 0;
+    f.deps.save = async () => {
+      // The merged save works; writing the pre-import cache back does not.
+      if (++saves > 1) throw "write_failed:disk full";
+    };
+    const p = await prepareLocalVault({ ...localVault(), trash: [], items: localVault().items.map((i) => ({ ...i, attachments: [] })) }, async () => ({ converted: [], skipped: [] }));
+    const res = await joinLocalVault(p, pulled.state, pulled.data, f.deps, { keepAccount: true, marker });
+    expect(res.outcome).toBe("partial");
+    expect(res.pushed).toBe(false);
+    expect(res.restoreFailed).toBe(true);
+    expect(res.error).toBe("write_failed:disk full");
+    expect(res.state.importedFrom).toEqual(marker);
+    expect(f.forgotten).toBe(false);
   });
 });
