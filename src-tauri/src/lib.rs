@@ -1,3 +1,4 @@
+pub mod account;
 mod attachments;
 mod browser;
 mod hello;
