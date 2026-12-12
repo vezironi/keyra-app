@@ -292,19 +292,44 @@ export function EmptyState({ icon: Icon, title, description, action }: { icon: L
 }
 
 /** Read-only labelled value row used in detail panes, with copy and optional reveal. */
-export function DetailRow({ label, value, secret, mono, copyLabel, extra }: { label: string; value: string; secret?: boolean; mono?: boolean; copyLabel?: string; extra?: ReactNode }) {
+export function DetailRow({
+  label,
+  value,
+  secret,
+  mono,
+  link,
+  copyLabel,
+  extra,
+}: {
+  label: string;
+  value: string;
+  secret?: boolean;
+  mono?: boolean;
+  /** Shows the value in the link color (URLs). */
+  link?: boolean;
+  copyLabel?: string;
+  extra?: ReactNode;
+}) {
   const { copy } = useVault();
   const [shown, setShown] = useState(false);
   if (!value) return null;
+  const hidden = secret && !shown;
   return (
-    <div className="group flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-b-0">
+    <div className="flex items-center gap-3 px-5 py-3 border-b border-line last:border-b-0">
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-fg-3">{label}</div>
-        <div className={cn("text-sm text-fg mt-0.5 break-all selectable", (mono || secret) && "font-mono")}>
-          {secret && !shown ? "•".repeat(Math.min(value.length, 16)) : value}
+        <div className="text-[12.5px] font-medium text-fg-2/80">{label}</div>
+        <div
+          className={cn(
+            "text-[14.5px] leading-6 text-fg mt-0.5 break-all selectable",
+            mono && !hidden && "font-mono text-[13px]",
+            link && "text-link",
+            hidden && "tracking-[0.18em] font-bold select-none",
+          )}
+        >
+          {hidden ? "•".repeat(14) : value}
         </div>
       </div>
-      <div className="flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-1 shrink-0">
         {extra}
         {secret && <IconButton icon={shown ? EyeOff : Eye} label={t(shown ? "common.hide" : "common.show")} onClick={() => setShown((s) => !s)} />}
         <IconButton icon={Copy} label={t("common.copy")} onClick={() => copy(value, copyLabel ?? label)} />

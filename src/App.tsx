@@ -13,7 +13,7 @@ import { applyUpdate, findUpdate, promptUpdate, updatesSupported } from "./lib/u
 import { VaultProvider, useVault, type Toast } from "./lib/store";
 import { DEMO_PASSWORD, isDemo } from "./lib/demo";
 import { daysUntilNext, isBilling, reconcile } from "./lib/subscriptions";
-import { cn, formatMoney, relativeDays, setDateFormat } from "./lib/format";
+import { formatMoney, relativeDays, setDateFormat } from "./lib/format";
 import { resolveLanguage, setLanguage, t, type LanguagePreference } from "@/i18n";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -54,7 +54,7 @@ interface Prefs {
 }
 
 const PREFS_KEY = "keyra-prefs";
-const DEFAULT_PREFS: Prefs = { theme: "system", language: "system", font: "manrope", closeToTray: true, globalShortcut: "CommandOrControl+Shift+Space", browserIntegration: false, autoUpdate: true, testAccount: false };
+const DEFAULT_PREFS: Prefs = { theme: "system", language: "system", font: "inter", closeToTray: true, globalShortcut: "CommandOrControl+Shift+Space", browserIntegration: false, autoUpdate: true, testAccount: false };
 
 function loadPrefs(): Prefs {
   try {
@@ -373,7 +373,7 @@ function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boole
       {testAccount && !isDemo && <TestBanner />}
       <div className="flex flex-1 min-h-0 w-full flex-row overflow-hidden">
         <Sidebar />
-        <main className={cn("flex flex-col flex-1 min-w-0 my-2 mr-2 rounded-xl border border-line-strong bg-surface overflow-hidden")}>
+        <main className="flex flex-col flex-1 min-w-0 bg-surface overflow-hidden">
           <PageComponent key={nav.page} />
         </main>
       </div>

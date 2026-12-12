@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { CreditCard, FileText, Globe, IdCard, type LucideIcon } from "lucide-react";
+import { CreditCard, FileText, Globe, IdCard, KeyRound, StickyNote, type LucideIcon } from "lucide-react";
 import type { CardColor, CardItem, ItemType, VaultItem } from "../lib/types";
 import { cn, groupCardNumber, hostname, initials } from "../lib/format";
 import { useVault } from "../lib/store";
@@ -11,7 +11,74 @@ export const TYPE_ICON: Record<ItemType, LucideIcon> = {
   card: CreditCard,
   note: FileText,
   identity: IdCard,
+  ssh: KeyRound,
 };
+
+/** Sidebar order of the item categories. */
+export const ITEM_TYPES: ItemType[] = ["login", "card", "identity", "note", "ssh"];
+
+/** Solid tile color of each category in the sidebar. */
+export const TYPE_COLOR: Record<ItemType, string> = {
+  login: "#2f6fe0",
+  card: "#3fa35b",
+  identity: "#9b55d6",
+  note: "#f47d1d",
+  ssh: "#697281",
+};
+
+/** Letter-tile colors, picked by name so an item keeps its color. */
+const TILE_COLORS = ["#2e8bc6", "#5e5d63", "#fd933f", "#646f85", "#2944af", "#f38c4a", "#9761ed", "#2d3037", "#5085ef", "#e05692", "#f4aa3f", "#686fe3", "#3fa35b", "#e5484d"];
+
+function hashColor(name: string): string {
+  let h = 0;
+  for (const ch of name.toLowerCase()) h = (h * 31 + ch.codePointAt(0)!) >>> 0;
+  return TILE_COLORS[h % TILE_COLORS.length];
+}
+
+const TYPE_TILE: Partial<Record<ItemType, { color: string; icon: LucideIcon }>> = {
+  note: { color: "#f4aa3f", icon: StickyNote },
+  identity: { color: "#9761ed", icon: IdCard },
+  ssh: { color: "#646f85", icon: KeyRound },
+};
+
+const CARD_TILE: Record<CardColor, string> = {
+  graphite: "#3a3a3f",
+  ocean: "#2e8bc6",
+  forest: "#2f8f68",
+  sunset: "#f06a3c",
+  violet: "#6a4fd8",
+  rose: "#d9468f",
+  gold: "#d99a1e",
+};
+
+/** Rounded, softly shaded tile: the item's initial, or its category glyph. */
+export function ItemTile({ item, size = 36, className }: { item: VaultItem; size?: number; className?: string }) {
+  let color: string;
+  let Icon: LucideIcon | null = null;
+  if (item.type === "card") {
+    color = CARD_TILE[item.color] ?? CARD_TILE.ocean;
+    Icon = CreditCard;
+  } else if (TYPE_TILE[item.type]) {
+    ({ color, icon: Icon } = TYPE_TILE[item.type]!);
+  } else {
+    color = hashColor(item.name || "?");
+  }
+  const letter = (item.name.trim()[0] ?? "?").toLocaleUpperCase();
+  return (
+    <div
+      className={cn("shrink-0 flex items-center justify-center text-white font-semibold shadow-[inset_0_0_0_0.5px_rgb(0_0_0/0.12)]", className)}
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size * 0.24,
+        fontSize: size * 0.46,
+        background: `linear-gradient(180deg, color-mix(in oklab, ${color} 82%, white) 0%, ${color} 100%)`,
+      }}
+    >
+      {Icon ? <Icon size={size * 0.5} strokeWidth={1.9} /> : letter}
+    </div>
+  );
+}
 
 export const typeLabel = (type: ItemType) => tDynamic(`itemType.${type}`);
 

@@ -3,6 +3,7 @@ import { Copy } from "lucide-react";
 import { generateTotp, parseTotp } from "../lib/totp";
 import { useVault } from "../lib/store";
 import { IconButton } from "./kit";
+import { cn } from "../lib/format";
 import { t } from "@/i18n";
 
 export function TotpRow({ secret }: { secret: string }) {
@@ -31,38 +32,44 @@ export function TotpRow({ secret }: { secret: string }) {
 
   if (!cfg) {
     return (
-      <div className="px-4 py-2.5 border-b border-line">
-        <div className="text-xs font-medium text-fg-3">{t("totp.label")}</div>
+      <div className="px-5 py-3 border-b border-line last:border-b-0">
+        <div className="text-[12.5px] font-medium text-fg-2/80">{t("ui.verificationCode")}</div>
         <div className="text-sm text-red-600 mt-0.5">{t("totp.invalid")}</div>
       </div>
     );
   }
 
   const half = Math.ceil(code.length / 2);
-  const pct = cfg ? remaining / cfg.period : 0;
+  const pct = remaining / cfg.period;
+  const urgent = remaining <= 5;
   return (
-    <div className="group flex items-center gap-3 px-4 py-2.5 border-b border-line last:border-b-0">
+    <div className="flex items-center gap-3 px-5 py-3 border-b border-line last:border-b-0">
       <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-fg-3">{t("totp.label")}</div>
-        <div className="text-lg font-mono font-semibold tracking-widest text-fg mt-0.5 selectable">
-          {code.slice(0, half)} {code.slice(half)}
+        <div className="text-[12.5px] font-medium text-fg-2/80">{t("ui.verificationCode")}</div>
+        <div className="flex items-center gap-4 mt-1">
+          <span className={cn("text-[26px] leading-8 font-bold tabular-nums tracking-[0.06em] selectable", urgent ? "text-red-600" : "text-link")}>
+            {code.slice(0, half)}
+            <span className="inline-block w-4" />
+            {code.slice(half)}
+          </span>
+          <span className="flex items-center gap-1.5 text-[13px] font-medium text-fg-2 tabular-nums">
+            <svg viewBox="0 0 20 20" className="w-[18px] h-[18px] -rotate-90">
+              <circle cx="10" cy="10" r="8" fill="none" stroke="var(--line)" strokeWidth="2.2" />
+              <circle
+                cx="10"
+                cy="10"
+                r="8"
+                fill="none"
+                stroke={urgent ? "var(--color-red-500)" : "var(--brand)"}
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeDasharray={`${pct * 50.27} 50.27`}
+                className="transition-[stroke-dasharray] duration-1000 ease-linear"
+              />
+            </svg>
+            {remaining}s
+          </span>
         </div>
-      </div>
-      <div className="relative w-8 h-8" title={`${remaining} sn`}>
-        <svg viewBox="0 0 36 36" className="w-8 h-8 -rotate-90">
-          <circle cx="18" cy="18" r="15" fill="none" stroke="var(--line)" strokeWidth="3" />
-          <circle
-            cx="18"
-            cy="18"
-            r="15"
-            fill="none"
-            stroke={remaining <= 5 ? "var(--color-red-500)" : "var(--fg)"}
-            strokeWidth="3"
-            strokeLinecap="round"
-            strokeDasharray={`${pct * 94.25} 94.25`}
-          />
-        </svg>
-        <span className="absolute inset-0 flex items-center justify-center text-[10px] font-semibold text-fg-2">{remaining}</span>
       </div>
       <IconButton icon={Copy} label={t("common.copy")} onClick={() => copy(code, t("totp.copyLabel"))} />
     </div>

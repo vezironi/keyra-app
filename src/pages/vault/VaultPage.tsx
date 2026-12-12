@@ -1,87 +1,164 @@
-import { useEffect, useMemo, useState } from "react";
-import { Check, Folder, FolderPlus, Layers, Pencil, Plus, Star, Trash, Trash2, Vault, X } from "lucide-react";
-import type { ItemType, TrashedItem, VaultItem } from "../../lib/types";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ChevronLeft, ChevronRight, Lock, Paperclip, Plus, RefreshCw, Search, Star, Timer, Trash, Trash2, Vault, X } from "lucide-react";
+import type { ItemType, TrashedItem, VaultFilter, VaultItem } from "../../lib/types";
 import { useVault } from "../../lib/store";
-import { cn, maskCardNumber, relativeTime, searchKey, uid } from "../../lib/format";
+import { cn, maskCardNumber, nowIso, relativeTime, searchKey, uid } from "../../lib/format";
 import { moveToTrash, purge, restore, TRASH_DAYS } from "../../lib/trash";
 import { newItem } from "../../lib/defaults";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import { Button, ConfirmModal, EmptyState, IconButton, Input, SearchInput } from "@/components/kit";
-import { ItemIcon, TYPE_ICON, typeLabel } from "../../components/visuals";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { ConfirmModal, EmptyState } from "@/components/kit";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { ITEM_TYPES, ItemTile, TYPE_COLOR, TYPE_ICON, typeLabel } from "../../components/visuals";
 import { ItemDetail } from "./ItemDetail";
 import { ItemEditor } from "./ItemEditor";
 import { getLocale, t } from "@/i18n";
 
-type Filter = { kind: "all" } | { kind: "favorites" } | { kind: "type"; type: ItemType } | { kind: "folder"; id: string | null } | { kind: "trash" };
-
 const isTrashed = (i: VaultItem | TrashedItem): i is TrashedItem => "deletedAt" in i;
+const isMac = typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
 
-const TYPES: ItemType[] = ["login", "card", "identity", "note"];
-
-function subtitle(item: VaultItem): string {
+export function subtitle(item: VaultItem): string {
   switch (item.type) {
     case "login":
       return item.username || item.urls[0] || "";
-    case "card":
-      return [item.brand, maskCardNumber(item.number)].filter(Boolean).join(" ");
+    case "card": {
+      const last = item.number.replace(/\D/g, "").slice(-4);
+      return [item.brand, last ? `•••• ${last}` : maskCardNumber(item.number)].filter(Boolean).join(" ");
+    }
     case "identity":
-      return [item.firstName, item.lastName].filter(Boolean).join(" ") || item.email;
+      return item.email || [item.firstName, item.lastName].filter(Boolean).join(" ");
     case "note":
-      return item.notes.split("\n")[0].slice(0, 60);
+      return typeLabel("note");
+    case "ssh":
+      return item.fingerprint || item.keyType;
   }
 }
 
 function matches(item: VaultItem, q: string): boolean {
   if (!q) return true;
-  const hay = [item.name, item.notes, subtitle(item), ...(item.type === "login" ? item.urls : []), ...item.fields.map((f) => (f.hidden ? f.label : `${f.label} ${f.value}`))]
-    .join(" ");
+  const hay = [
+    item.name,
+    item.notes,
+    subtitle(item),
+    ...(item.type === "login" ? item.urls : []),
+    ...(item.type === "ssh" ? [item.publicKey] : []),
+    ...item.fields.map((f) => (f.hidden ? f.label : `${f.label} ${f.value}`)),
+  ].join(" ");
   const folded = searchKey(hay);
   return searchKey(q)
     .split(/\s+/)
     .every((w) => folded.includes(w));
 }
 
+function ToolbarButton({ label, onClick, disabled, children }: { label: string; onClick: () => void; disabled?: boolean; children: React.ReactNode }) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          aria-label={label}
+          onClick={onClick}
+          disabled={disabled}
+          className="w-9 h-9 flex items-center justify-center rounded-lg text-fg-2 hover:bg-hover hover:text-fg cursor-pointer disabled:text-fg-4 disabled:hover:bg-transparent disabled:cursor-default"
+        >
+          {children}
+        </button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function VaultPage() {
-  const { data, update, nav, copy, toast } = useVault();
-  const [filter, setFilter] = useState<Filter>({ kind: "all" });
+  const { data, update, nav, toast, back, forward, canBack, canForward, lock, saveNow, saveState } = useVault();
+  const filter: VaultFilter = nav.filter ?? { kind: "all" };
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(nav.focusId ?? null);
   const [editing, setEditing] = useState<{ item: VaultItem; isNew: boolean } | null>(null);
   const [confirmPurge, setConfirmPurge] = useState<TrashedItem[] | null>(null);
-  const [newFolder, setNewFolder] = useState<string | null>(null);
-  const [renaming, setRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (nav.focusId) {
       setSelectedId(nav.focusId);
-      setFilter({ kind: "all" });
       setEditing(null);
     }
   }, [nav]);
 
+  // Ctrl/⌘+F focuses the vault search.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   const inTrash = filter.kind === "trash";
   const items = useMemo(() => {
-    if (filter.kind === "trash") return data.trash.filter((i) => matches(i, query.trim())).sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
+    const q = query.trim();
+    if (filter.kind === "trash") return data.trash.filter((i) => matches(i, q)).sort((a, b) => b.deletedAt.localeCompare(a.deletedAt));
     const list = data.items.filter((i) => {
       if (filter.kind === "favorites" && !i.favorite) return false;
       if (filter.kind === "type" && i.type !== filter.type) return false;
       if (filter.kind === "folder" && i.folderId !== filter.id) return false;
-      return matches(i, query.trim());
+      if (filter.kind === "collection" && !i.collectionIds.includes(filter.id)) return false;
+      return matches(i, q);
     });
-    return list.sort((a, b) => Number(b.favorite) - Number(a.favorite) || a.name.localeCompare(b.name, getLocale()));
+    return list.sort((a, b) => a.name.localeCompare(b.name, getLocale(), { sensitivity: "base" }));
   }, [data.items, data.trash, filter, query]);
+
+  // Keep something selected, like a native three-pane app.
+  useEffect(() => {
+    if (editing) return;
+    if (!selectedId || !items.some((i) => i.id === selectedId)) setSelectedId(items[0]?.id ?? null);
+  }, [items, selectedId, editing]);
 
   const selected = (inTrash ? data.trash : data.items).find((i) => i.id === selectedId) ?? null;
 
+  const title = (() => {
+    switch (filter.kind) {
+      case "all":
+        return t("nav.allItems");
+      case "favorites":
+        return t("vault.favorites");
+      case "type":
+        return t(`ui.cat.${filter.type}`);
+      case "folder":
+        return filter.id ? (data.folders.find((f) => f.id === filter.id)?.name ?? "") : t("vault.noFolder");
+      case "collection":
+        return data.collections.find((c) => c.id === filter.id)?.name ?? "";
+      case "trash":
+        return t("vault.trash");
+    }
+  })();
+
   const startNew = (type: ItemType) => {
     const item = newItem(type, filter.kind === "folder" ? filter.id : null);
+    if (filter.kind === "collection") item.collectionIds = [filter.id];
+    if (filter.kind === "favorites") item.favorite = true;
     setEditing({ item, isNew: true });
   };
 
   const trashItem = (item: VaultItem) => {
     update((d) => moveToTrash(d, item));
-    if (selectedId === item.id) setSelectedId(null);
+    setEditing(null);
+    setSelectedId(null);
     toast(t("vault.trashed", { days: TRASH_DAYS }));
+  };
+
+  const duplicate = (item: VaultItem) => {
+    const now = nowIso();
+    // Attachment files belong to one item; the copy starts without them.
+    const copy = { ...structuredClone(item), id: uid(), name: t("ui.copySuffix", { name: item.name }), attachments: [], createdAt: now, updatedAt: now } as VaultItem;
+    if (copy.type === "login") copy.passwordHistory = [];
+    update((d) => ({ ...d, items: [...d.items, copy] }));
+    setSelectedId(copy.id);
+    toast(t("ui.duplicated"), "success");
   };
 
   const restoreItem = (item: TrashedItem) => {
@@ -97,211 +174,187 @@ export function VaultPage() {
     toast(t("vault.deleted"));
   };
 
-  const addFolder = () => {
-    const name = newFolder?.trim();
-    if (name) update((d) => ({ ...d, folders: [...d.folders, { id: uid(), name }] }));
-    setNewFolder(null);
+  const sync = async () => {
+    setSyncing(true);
+    await saveNow();
+    window.setTimeout(() => setSyncing(false), 600);
+    toast(t("ui.synced"), "success");
   };
 
-  const renameFolder = () => {
-    if (renaming?.name.trim()) update((d) => ({ ...d, folders: d.folders.map((f) => (f.id === renaming.id ? { ...f, name: renaming.name.trim() } : f)) }));
-    setRenaming(null);
+  const select = (id: string) => {
+    setSelectedId(id);
+    setEditing(null);
   };
-
-  const deleteFolder = (id: string) => {
-    update((d) => ({
-      ...d,
-      folders: d.folders.filter((f) => f.id !== id),
-      items: d.items.map((i) => (i.folderId === id ? { ...i, folderId: null } : i)),
-    }));
-    if (filter.kind === "folder" && filter.id === id) setFilter({ kind: "all" });
-  };
-
-  const count = (pred: (i: VaultItem) => boolean) => data.items.filter(pred).length;
-  const filterBtn = (active: boolean, onClick: () => void, Icon: typeof Vault, label: string, n: number) => (
-    <button
-      key={label}
-      type="button"
-      onClick={onClick}
-      className={cn(
-        "flex items-center gap-2 w-full h-8 px-2 rounded-md text-[13px] font-medium cursor-pointer transition-colors",
-        active ? "bg-hover text-fg" : "text-fg-2 hover:bg-hover hover:text-fg",
-      )}
-    >
-      <Icon size={15} className="shrink-0" />
-      <span className="truncate flex-1 text-left">{label}</span>
-      <span className="text-[11px] text-fg-4 tabular-nums">{n}</span>
-    </button>
-  );
-
-  const isActive = (f: Filter) => JSON.stringify(f) === JSON.stringify(filter);
 
   return (
-    <div className="flex h-full min-h-0">
-      {/* Filters */}
-      <div className="w-52 shrink-0 border-r border-line flex flex-col min-h-0">
-        <div className="px-3 pt-5 pb-3">
-          <h1 className="text-xl font-bold text-fg tracking-tight px-1">{t("vault.title")}</h1>
+    <div className="flex flex-col h-full min-h-0">
+      {/* Toolbar */}
+      <header className="flex items-center h-[56px] shrink-0 border-b border-line bg-surface">
+        <div className="w-[330px] shrink-0 flex items-center gap-1 pl-3 pr-4 min-w-0">
+          <ToolbarButton label={t("ui.back")} onClick={back} disabled={!canBack}>
+            <ChevronLeft size={19} />
+          </ToolbarButton>
+          <ToolbarButton label={t("ui.forward")} onClick={forward} disabled={!canForward}>
+            <ChevronRight size={19} />
+          </ToolbarButton>
+          <h1 className="ml-2 text-[17px] font-semibold text-fg truncate">{title}</h1>
+          <span className="ml-1.5 text-[14px] text-fg-3 whitespace-nowrap">{t("ui.items", { count: (inTrash ? data.trash : items).length })}</span>
         </div>
-        <div className="flex-1 overflow-y-auto px-3 pb-3 flex flex-col gap-4">
-          <div className="flex flex-col gap-0.5">
-            {filterBtn(isActive({ kind: "all" }), () => setFilter({ kind: "all" }), Layers, t("nav.allItems"), data.items.length)}
-            {filterBtn(isActive({ kind: "favorites" }), () => setFilter({ kind: "favorites" }), Star, t("vault.favorites"), count((i) => i.favorite))}
-          </div>
-          <div className="flex flex-col gap-0.5">
-            <span className="text-xs font-medium text-fg-3 px-2 mb-1">{t("vault.types")}</span>
-            {TYPES.map((type) => filterBtn(isActive({ kind: "type", type }), () => setFilter({ kind: "type", type }), TYPE_ICON[type], typeLabel(type), count((i) => i.type === type)))}
-          </div>
-          <div className="flex flex-col gap-0.5">
-            <div className="flex items-center justify-between px-2 mb-1">
-              <span className="text-xs font-medium text-fg-3">{t("vault.folders")}</span>
-              <button type="button" onClick={() => setNewFolder("")} className="text-fg-3 hover:text-fg cursor-pointer" title={t("vault.addFolder")}>
-                <FolderPlus size={14} />
-              </button>
-            </div>
-            {data.folders.map((f) =>
-              renaming?.id === f.id ? (
-                <div key={f.id} className="flex items-center gap-1">
-                  <Input value={renaming.name} autoFocus onChange={(e) => setRenaming({ ...renaming, name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && renameFolder()} onBlur={renameFolder} className="h-8" />
-                </div>
-              ) : (
-                <div key={f.id} className="group relative">
-                  {filterBtn(isActive({ kind: "folder", id: f.id }), () => setFilter({ kind: "folder", id: f.id }), Folder, f.name, count((i) => i.folderId === f.id))}
-                  <div className="absolute right-1 top-1/2 -translate-y-1/2 hidden group-hover:flex bg-surface rounded">
-                    <IconButton icon={Pencil} label={t("vault.rename")} onClick={() => setRenaming({ id: f.id, name: f.name })} className="w-6 h-6" />
-                    <IconButton icon={Trash2} label={t("vault.deleteFolder")} onClick={() => deleteFolder(f.id)} className="w-6 h-6 hover:text-red-600" />
-                  </div>
-                </div>
-              ),
-            )}
-            {filterBtn(isActive({ kind: "folder", id: null }), () => setFilter({ kind: "folder", id: null }), Folder, t("vault.noFolder"), count((i) => !i.folderId))}
-            {newFolder !== null && (
-              <div className="flex items-center gap-1 mt-1">
-                <Input value={newFolder} autoFocus placeholder={t("vault.folderName")} onChange={(e) => setNewFolder(e.target.value)} onKeyDown={(e) => (e.key === "Enter" ? addFolder() : e.key === "Escape" && setNewFolder(null))} className="h-8" />
-                <IconButton icon={Check} label={t("common.add")} onClick={addFolder} />
-                <IconButton icon={X} label={t("common.cancel")} onClick={() => setNewFolder(null)} />
-              </div>
-            )}
-          </div>
-          <div className="flex flex-col gap-0.5 mt-auto">
-            {filterBtn(inTrash, () => setFilter({ kind: "trash" }), Trash, t("vault.trash"), data.trash.length)}
-          </div>
-        </div>
-      </div>
 
-      {/* List */}
-      <div className="w-80 shrink-0 border-r border-line flex flex-col min-h-0">
-        <div className="flex items-center gap-2 p-3 border-b border-line">
-          <SearchInput value={query} onChange={setQuery} placeholder={t("vault.search")} />
-          {inTrash ? (
-            <Button variant="danger" icon={Trash2} disabled={!data.trash.length} onClick={() => setConfirmPurge(data.trash)}>
-              {t("vault.emptyTrash")}
-            </Button>
-          ) : (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <Button variant="primary" icon={Plus}>
-                {t("common.add")}
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuLabel>{t("vault.newItem")}</DropdownMenuLabel>
-              {TYPES.map((type) => {
-                const Icon = TYPE_ICON[type];
-                return (
-                  <DropdownMenuItem key={type} onSelect={() => startNew(type)}>
-                    <Icon /> {typeLabel(type)}
-                  </DropdownMenuItem>
-                );
-              })}
-            </DropdownMenuContent>
-          </DropdownMenu>
-          )}
-        </div>
-        {inTrash && <p className="px-4 py-2 border-b border-line text-xs font-medium text-fg-3">{t("vault.trashHint", { days: TRASH_DAYS })}</p>}
-        <div className="flex-1 overflow-y-auto p-1.5">
-          {items.length === 0 ? (
-            inTrash && !query ? (
-              <EmptyState icon={Trash} title={t("vault.trashEmpty")} />
+        <div className="flex-1 min-w-0 flex items-center gap-2 px-4">
+          <label className="flex-1 max-w-[520px] min-w-0 flex items-center gap-2.5 h-9 px-3 rounded-[10px] bg-subtle border border-transparent focus-within:border-brand/50 focus-within:bg-surface transition-colors">
+            <Search size={16} className="text-fg-3 shrink-0" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Escape" && setQuery("")}
+              placeholder={t("ui.searchVault")}
+              spellCheck={false}
+              className="flex-1 min-w-0 bg-transparent outline-none text-[14.5px] text-fg placeholder:text-fg-3"
+            />
+            {query ? (
+              <button type="button" aria-label={t("common.cancel")} onClick={() => setQuery("")} className="text-fg-3 hover:text-fg cursor-pointer">
+                <X size={15} />
+              </button>
             ) : (
-              <EmptyState icon={Vault} title={t(query ? "vault.noResults" : "vault.empty")} description={t(query ? "vault.tryOther" : "vault.emptyDesc")} />
+              <kbd className="shrink-0 h-[22px] px-1.5 rounded-md bg-line text-[11px] font-semibold text-fg-2 flex items-center">{isMac ? "⌘F" : "Ctrl F"}</kbd>
+            )}
+          </label>
+
+          <div className="ml-auto flex items-center gap-1 shrink-0">
+            <ToolbarButton label={t("ui.syncNow")} onClick={sync}>
+              <RefreshCw size={18} className={cn((syncing || saveState === "saving") && "animate-spin")} />
+            </ToolbarButton>
+            <ToolbarButton label={t("nav.lockHint")} onClick={lock}>
+              <Lock size={18} />
+            </ToolbarButton>
+            <span className="w-px h-6 bg-line mx-2" />
+            {inTrash ? (
+              <button
+                type="button"
+                disabled={!data.trash.length}
+                onClick={() => setConfirmPurge(data.trash)}
+                className="flex items-center gap-2 h-9 px-4 rounded-[10px] bg-red-600 text-white text-[14.5px] font-medium hover:bg-red-700 cursor-pointer disabled:opacity-50 disabled:cursor-default"
+              >
+                <Trash2 size={16} /> {t("vault.emptyTrash")}
+              </button>
+            ) : (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button type="button" className="flex items-center gap-2 h-9 pl-3.5 pr-4 rounded-[10px] bg-brand text-white text-[14.5px] font-medium hover:bg-primary-hover cursor-pointer shadow-sm">
+                    <Plus size={18} strokeWidth={2.2} /> {t("ui.newItem")}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-52">
+                  {ITEM_TYPES.map((type) => {
+                    const Icon = TYPE_ICON[type];
+                    return (
+                      <DropdownMenuItem key={type} onSelect={() => startNew(type)}>
+                        <span className="w-5 h-5 rounded-[5px] flex items-center justify-center text-white" style={{ background: TYPE_COLOR[type] }}>
+                          <Icon className="size-3! text-white" />
+                        </span>
+                        {typeLabel(type)}
+                      </DropdownMenuItem>
+                    );
+                  })}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <div className="flex flex-1 min-h-0">
+        {/* List */}
+        <div className="w-[330px] shrink-0 border-r border-line flex flex-col min-h-0 bg-surface">
+          {inTrash && <p className="px-5 py-2.5 border-b border-line text-xs font-medium text-fg-3">{t("vault.trashHint", { days: TRASH_DAYS })}</p>}
+          <div className="flex-1 overflow-y-auto px-2 py-2">
+            {items.length === 0 ? (
+              inTrash && !query ? (
+                <EmptyState icon={Trash} title={t("vault.trashEmpty")} />
+              ) : (
+                <EmptyState icon={Vault} title={t(query ? "vault.noResults" : "vault.empty")} description={t(query ? "vault.tryOther" : "vault.emptyDesc")} />
+              )
+            ) : (
+              <ul className="flex flex-col gap-0.5">
+                {items.map((item) => {
+                  const active = item.id === selectedId && !editing?.isNew;
+                  return (
+                    <li key={item.id}>
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        aria-selected={active}
+                        onClick={() => select(item.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") select(item.id);
+                          if (e.key === "Delete" && !isTrashed(item)) trashItem(item);
+                          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                            e.preventDefault();
+                            const next = (e.currentTarget.parentElement?.[e.key === "ArrowDown" ? "nextElementSibling" : "previousElementSibling"] as HTMLElement | null)?.firstElementChild as HTMLElement | null;
+                            next?.focus();
+                            next?.click();
+                          }
+                        }}
+                        className={cn(
+                          "flex items-center gap-3 px-3 py-[9px] rounded-[9px] cursor-pointer outline-none transition-colors",
+                          active ? "bg-brand text-white" : "hover:bg-hover focus-visible:bg-hover",
+                        )}
+                      >
+                        <ItemTile item={item} size={36} />
+                        <div className="min-w-0 flex-1">
+                          <div className={cn("text-[14.5px] font-semibold truncate leading-5", active ? "text-white" : "text-fg")}>{item.name || t("common.unnamed")}</div>
+                          <div className={cn("text-[13px] truncate leading-5", active ? "text-white/85" : "text-fg-3")}>
+                            {isTrashed(item) ? t("vault.deletedWhen", { when: relativeTime(item.deletedAt) }) : subtitle(item) || typeLabel(item.type)}
+                          </div>
+                        </div>
+                        <div className={cn("flex items-center gap-2 shrink-0", active ? "text-white" : "text-fg-3")}>
+                          {item.attachments.length > 0 && <Paperclip size={14} />}
+                          {item.type === "login" && item.totp && <Timer size={15} />}
+                          {item.favorite && <Star size={15} className={cn("fill-current", !active && "text-amber-500")} />}
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        {/* Detail / editor */}
+        <div className="flex-1 min-w-0 min-h-0 bg-pane">
+          {editing ? (
+            <ItemEditor
+              key={editing.item.id}
+              initial={editing.item}
+              isNew={editing.isNew}
+              onCancel={() => setEditing(null)}
+              onDelete={editing.isNew ? undefined : () => trashItem(editing.item)}
+              onSaved={(item) => {
+                setEditing(null);
+                setSelectedId(item.id);
+              }}
+            />
+          ) : selected ? (
+            isTrashed(selected) ? (
+              <ItemDetail item={selected} trashed={{ onRestore: () => restoreItem(selected), onDelete: () => setConfirmPurge([selected]) }} />
+            ) : (
+              <ItemDetail item={selected} onEdit={() => setEditing({ item: selected, isNew: false })} onDuplicate={() => duplicate(selected)} />
             )
           ) : (
-            items.map((item) => (
-              <div
-                key={item.id}
-                role="button"
-                tabIndex={0}
-                onClick={() => {
-                  setSelectedId(item.id);
-                  setEditing(null);
-                }}
-                onKeyDown={(e) => e.key === "Enter" && setSelectedId(item.id)}
-                className={cn(
-                  "group flex items-center gap-3 px-2.5 py-2 rounded-lg cursor-pointer transition-colors",
-                  item.id === selectedId ? "bg-hover" : "hover:bg-hover/60",
-                )}
-              >
-                <ItemIcon item={item} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-sm font-semibold text-fg truncate">{item.name || t("common.unnamed")}</span>
-                    {item.favorite && <Star size={11} className="text-amber-500 fill-current shrink-0" />}
-                  </div>
-                  <div className="text-xs font-medium text-fg-3 truncate">
-                    {isTrashed(item) ? t("vault.deletedWhen", { when: relativeTime(item.deletedAt) }) : subtitle(item) || typeLabel(item.type)}
-                  </div>
-                </div>
-                {!inTrash && item.type === "login" && item.password && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      copy(item.password, t("common.password"));
-                    }}
-                    className="hidden group-hover:flex h-6 px-2 items-center rounded border border-line-strong bg-surface text-[11px] font-semibold text-fg-2 hover:text-fg cursor-pointer"
-                  >
-                    {t("common.password")}
-                  </button>
-                )}
-              </div>
-            ))
+            <div className="h-full flex items-center justify-center">
+              <EmptyState icon={Vault} title={t("vault.pick")} description={t("vault.pickDesc")} />
+            </div>
           )}
         </div>
-      </div>
-
-      {/* Detail / editor */}
-      <div className="flex-1 min-w-0 min-h-0">
-        {editing ? (
-          <ItemEditor
-            key={editing.item.id}
-            initial={editing.item}
-            isNew={editing.isNew}
-            onCancel={() => setEditing(null)}
-            onSaved={(item) => {
-              setEditing(null);
-              setSelectedId(item.id);
-            }}
-          />
-        ) : selected ? (
-          isTrashed(selected) ? (
-            <ItemDetail item={selected} trashed={{ onRestore: () => restoreItem(selected), onDelete: () => setConfirmPurge([selected]) }} />
-          ) : (
-            <ItemDetail item={selected} onEdit={() => setEditing({ item: selected, isNew: false })} onDelete={() => trashItem(selected)} />
-          )
-        ) : (
-          <div className="h-full flex items-center justify-center">
-            <EmptyState icon={Vault} title={t("vault.pick")} description={t("vault.pickDesc")} />
-          </div>
-        )}
       </div>
 
       <ConfirmModal
         open={!!confirmPurge}
         title={t("vault.deleteTitle")}
-        message={
-          confirmPurge?.length === 1 ? t("vault.deleteBody", { name: confirmPurge[0].name }) : t("vault.emptyTrashBody", { count: confirmPurge?.length ?? 0 })
-        }
+        message={confirmPurge?.length === 1 ? t("vault.deleteBody", { name: confirmPurge[0].name }) : t("vault.emptyTrashBody", { count: confirmPurge?.length ?? 0 })}
         confirmLabel={t("vault.deleteForever")}
         onConfirm={() => confirmPurge && purgeItems(confirmPurge)}
         onClose={() => setConfirmPurge(null)}

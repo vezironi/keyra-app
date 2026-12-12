@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { writeText, clear } from "@tauri-apps/plugin-clipboard-manager";
-import type { Page, VaultData } from "./types";
+import type { Page, VaultData, VaultFilter } from "./types";
 import { api, errorMessage, isTauri } from "./api";
 import { t } from "@/i18n";
 
@@ -10,6 +10,8 @@ export interface Nav {
   page: Page;
   /** Item or subscription to select when the page opens. */
   focusId?: string;
+  /** What the vault list shows (vault page only). */
+  filter?: VaultFilter;
 }
 
 export interface Toast {
@@ -24,8 +26,16 @@ interface VaultContextValue {
   /** Swaps in data that is already persisted (e.g. after restoring a backup). */
   replaceData: (d: VaultData) => void;
   saveState: SaveState;
+  /** When the vault was last written to disk (ms). */
+  savedAt: number;
+  /** Writes pending changes now instead of after the debounce. */
+  saveNow: () => Promise<void>;
   nav: Nav;
-  navigate: (page: Page, focusId?: string) => void;
+  navigate: (page: Page, focusId?: string, filter?: VaultFilter) => void;
+  back: () => void;
+  forward: () => void;
+  canBack: boolean;
+  canForward: boolean;
   lock: () => void;
   /** Deletes the vault and every setting, then returns to first-run setup. */
   deleteAccount: (password: string) => Promise<void>;
@@ -54,7 +64,10 @@ interface ProviderProps {
 export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, children }: ProviderProps) {
   const [data, setData] = useState(initial);
   const [saveState, setSaveState] = useState<SaveState>("saved");
-  const [nav, setNav] = useState<Nav>({ page: "dashboard" });
+  const [savedAt, setSavedAt] = useState(() => Date.now());
+  // Back/forward history of the pages and vault filters visited this session.
+  const [history, setHistory] = useState<{ stack: Nav[]; index: number }>({ stack: [{ page: "vault", filter: { kind: "all" } }], index: 0 });
+  const nav = history.stack[history.index];
   const pending = useRef<VaultData | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const clipTimer = useRef<number | undefined>(undefined);
@@ -66,6 +79,7 @@ export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, c
     try {
       await api.save(JSON.stringify(snapshot));
       setSaveState(pending.current ? "saving" : "saved");
+      setSavedAt(Date.now());
     } catch (e) {
       setSaveState("error");
       toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
@@ -114,7 +128,23 @@ export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, c
     [flush, onDeleted],
   );
 
-  const navigate = useCallback((page: Page, focusId?: string) => setNav({ page, focusId }), []);
+  const saveNow = useCallback(async () => {
+    window.clearTimeout(timer.current);
+    await flush();
+  }, [flush]);
+
+  const navigate = useCallback((page: Page, focusId?: string, filter?: VaultFilter) => {
+    const next: Nav = { page, focusId, filter: page === "vault" ? (filter ?? { kind: "all" }) : undefined };
+    setHistory(({ stack, index }) => {
+      const cur = stack[index];
+      // Re-selecting the same view only updates it in place.
+      if (!focusId && cur.page === next.page && JSON.stringify(cur.filter) === JSON.stringify(next.filter)) return { stack, index };
+      const kept = [...stack.slice(Math.max(0, index - 49), index + 1), next];
+      return { stack: kept, index: kept.length - 1 };
+    });
+  }, []);
+  const back = useCallback(() => setHistory((h) => (h.index > 0 ? { ...h, index: h.index - 1 } : h)), []);
+  const forward = useCallback(() => setHistory((h) => (h.index < h.stack.length - 1 ? { ...h, index: h.index + 1 } : h)), []);
 
   const clearSeconds = data.settings.clipboardClearSeconds;
   const copy = useCallback(
@@ -145,7 +175,7 @@ export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, c
   }, [flush]);
 
   return (
-    <VaultContext.Provider value={{ data, update, replaceData, saveState, nav, navigate, lock, deleteAccount, toast, copy, openSearch }}>
+    <VaultContext.Provider value={{ data, update, replaceData, saveState, savedAt, saveNow, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch }}>
       {children}
     </VaultContext.Provider>
   );

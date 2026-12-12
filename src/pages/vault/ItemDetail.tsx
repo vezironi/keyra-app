@@ -1,16 +1,15 @@
 import { useState } from "react";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { ArchiveRestore, ChevronDown, Download, ExternalLink, File, History, Keyboard, Paperclip, Pencil, Plus, Repeat, Star, Trash2, X } from "lucide-react";
-import type { Attachment, CardItem, IdentityItem, LoginItem, VaultItem } from "../../lib/types";
+import { ArchiveRestore, ChevronRight, CopyPlus, Download, ExternalLink, File, Folder, Keyboard, Library, Paperclip, Pencil, Plus, Repeat, Star, Trash2, X } from "lucide-react";
+import type { Attachment, CardItem, IdentityItem, LoginItem, SshKeyItem, VaultItem } from "../../lib/types";
 import { useVault } from "../../lib/store";
 import { api, errorMessage, isTauri } from "../../lib/api";
 import { autotypeSteps } from "../../lib/autotype";
-import { cn, formatBytes, formatDate, formatMoney, groupCardNumber, hostname, nowIso, relativeTime } from "../../lib/format";
-import { passwordStrength, strengthColor, strengthLabel } from "../../lib/password";
+import { cn, formatBytes, formatDate, formatMoney, groupCardNumber, nowIso, relativeTime } from "../../lib/format";
 import { STATUS_STYLE, cycleShort, statusLabel } from "../../lib/subscriptions";
 import { Badge, Button, ConfirmModal, DetailRow, IconButton } from "@/components/kit";
-import { CardVisual, ItemIcon, cardMonthsLeft, typeLabel } from "../../components/visuals";
+import { CardVisual, ItemTile, TYPE_ICON, cardMonthsLeft, typeLabel } from "../../components/visuals";
 import { TotpRow } from "../../components/Totp";
 import { t } from "@/i18n";
 
@@ -20,59 +19,66 @@ export function openExternal(url: string) {
   else window.open(full, "_blank", "noopener");
 }
 
-function Section({ title, children }: { title?: string; children: React.ReactNode }) {
+export function Section({ title, action, children }: { title?: string; action?: React.ReactNode; children: React.ReactNode }) {
   return (
-    <div className="flex flex-col gap-1.5">
-      {title && <h4 className="text-xs font-semibold text-fg-3 px-1">{title}</h4>}
-      <div className="rounded-xl border border-line bg-surface overflow-hidden">{children}</div>
-    </div>
+    <section className="flex flex-col gap-2.5">
+      {(title || action) && (
+        <div className="flex items-center justify-between px-1">
+          {title && <h4 className="text-[13.5px] font-semibold text-fg-2">{title}</h4>}
+          {action}
+        </div>
+      )}
+      <div className="rounded-[12px] border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04)] overflow-hidden">{children}</div>
+    </section>
   );
 }
 
 function LoginSection({ item }: { item: LoginItem }) {
-  const strength = passwordStrength(item.password);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const urls = item.urls.filter(Boolean);
   return (
     <>
-      <Section title={t("item.loginInfo")}>
-        <DetailRow label={t("item.usernameEmail")} value={item.username} copyLabel={t("common.username")} />
-        <DetailRow
-          label={t("common.password")}
-          value={item.password}
-          secret
-          extra={<Badge className={cn("text-white", strengthColor[strength.score])}>{strengthLabel(strength)}</Badge>}
-        />
+      <Section title={t("ui.credentials")}>
+        <DetailRow label={t("common.username")} value={item.username} />
+        <DetailRow label={t("common.password")} value={item.password} secret />
         {item.totp && <TotpRow secret={item.totp} />}
       </Section>
-      {item.urls.some(Boolean) && (
+      {urls.length > 0 && (
         <Section title={t("item.websites")}>
-          {item.urls.filter(Boolean).map((url, i) => (
+          {urls.map((url, i) => (
             <DetailRow
               key={i}
-              label={hostname(url) || t("item.address")}
+              label={t("ui.website", { n: i + 1 })}
               value={url}
+              link
               copyLabel={t("item.address")}
               extra={<IconButton icon={ExternalLink} label={t("item.openBrowser")} onClick={() => openExternal(url)} />}
             />
           ))}
         </Section>
       )}
-      {item.passwordHistory.length > 0 && (
-        <div className="rounded-xl border border-line bg-surface overflow-hidden">
-          <button type="button" onClick={() => setHistoryOpen((o) => !o)} className="flex items-center gap-2 w-full px-4 h-10 text-sm font-medium text-fg-2 hover:bg-hover cursor-pointer">
-            <History size={15} /> {t("item.history", { count: item.passwordHistory.length })}
-            <ChevronDown size={15} className={cn("ml-auto transition-transform", historyOpen && "rotate-180")} />
-          </button>
-          {historyOpen && (
-            <div className="border-t border-line">
-              {[...item.passwordHistory].reverse().map((h, i) => (
-                <DetailRow key={i} label={formatDate(h.date.slice(0, 10))} value={h.password} secret copyLabel={t("item.oldPassword")} />
-              ))}
-            </div>
-          )}
+    </>
+  );
+}
+
+/** "Password History (n) ›" link; expands into the old passwords. */
+function PasswordHistory({ item }: { item: LoginItem }) {
+  const [open, setOpen] = useState(false);
+  const onToggle = () => setOpen((o) => !o);
+  if (!item.passwordHistory.length) return null;
+  return (
+    <section className="flex flex-col gap-2.5">
+      <button type="button" onClick={onToggle} className="self-start flex items-center gap-1 px-1 text-[13.5px] font-semibold text-fg-2 hover:text-fg cursor-pointer">
+        {t("item.history", { count: item.passwordHistory.length })}
+        <ChevronRight size={15} className={cn("text-fg-3 transition-transform", open && "rotate-90")} />
+      </button>
+      {open && (
+        <div className="rounded-[12px] border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04)] overflow-hidden">
+          {[...item.passwordHistory].reverse().map((h, i) => (
+            <DetailRow key={i} label={formatDate(h.date.slice(0, 10))} value={h.password} secret copyLabel={t("item.oldPassword")} />
+          ))}
         </div>
       )}
-    </>
+    </section>
   );
 }
 
@@ -110,6 +116,17 @@ function IdentitySection({ item }: { item: IdentityItem }) {
       <DetailRow label={t("item.birthDate")} value={item.birthDate ? formatDate(item.birthDate) : ""} />
       <DetailRow label={t("item.company")} value={item.company} />
       <DetailRow label={t("item.address")} value={[item.address, item.postalCode, item.city, item.country].filter(Boolean).join(", ")} />
+    </Section>
+  );
+}
+
+function SshSection({ item }: { item: SshKeyItem }) {
+  return (
+    <Section title={t("ui.keyDetails")}>
+      <DetailRow label={t("ui.keyType")} value={item.keyType} mono />
+      <DetailRow label={t("ui.fingerprint")} value={item.fingerprint} mono />
+      <DetailRow label={t("ui.publicKey")} value={item.publicKey} mono />
+      <DetailRow label={t("ui.privateKey")} value={item.privateKey} secret mono />
     </Section>
   );
 }
@@ -154,9 +171,9 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
 
   if (!isTauri || (readOnly && !item.attachments.length)) return null;
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-2.5">
       <div className="flex items-center justify-between px-1">
-        <h4 className="text-xs font-semibold text-fg-3">{t("item.attachments")}</h4>
+        <h4 className="text-[13.5px] font-semibold text-fg-2">{t("item.attachments")}</h4>
         {!readOnly && (
           <button type="button" onClick={add} disabled={busy} className="flex items-center gap-1 text-xs font-semibold text-fg-2 hover:text-fg cursor-pointer disabled:opacity-50">
             <Plus size={13} /> {t(busy ? "item.attachmentEncrypting" : "item.attachmentAdd")}
@@ -164,9 +181,9 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
         )}
       </div>
       {item.attachments.length > 0 ? (
-        <div className="rounded-xl border border-line bg-surface overflow-hidden">
+        <div className="rounded-[12px] border border-line bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.04)] overflow-hidden">
           {item.attachments.map((a) => (
-            <div key={a.id} className="group flex items-center gap-3 px-4 h-11 border-b border-line last:border-b-0">
+            <div key={a.id} className="group flex items-center gap-3 px-5 h-12 border-b border-line last:border-b-0">
               <File size={15} className="text-fg-3 shrink-0" />
               <span className="text-sm font-medium text-fg truncate flex-1">{a.name}</span>
               <span className="text-xs font-medium text-fg-3 tabular-nums">{formatBytes(a.size)}</span>
@@ -176,7 +193,7 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
           ))}
         </div>
       ) : (
-        <button type="button" onClick={add} disabled={busy} className="flex items-center justify-center gap-2 h-11 rounded-xl border border-dashed border-line-strong text-xs font-medium text-fg-3 hover:text-fg hover:bg-hover cursor-pointer">
+        <button type="button" onClick={add} disabled={busy} className="flex items-center justify-center gap-2 h-12 rounded-[12px] border border-dashed border-line-strong text-xs font-medium text-fg-3 hover:text-fg hover:bg-hover cursor-pointer">
           <Paperclip size={14} /> {t("item.attachmentHint")}
         </button>
       )}
@@ -194,14 +211,32 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
 interface ItemDetailProps {
   item: VaultItem;
   onEdit?: () => void;
-  onDelete?: () => void;
+  onDuplicate?: () => void;
   /** Shown from the trash: read-only, with restore / delete-forever actions. */
   trashed?: { onRestore: () => void; onDelete: () => void };
 }
 
-export function ItemDetail({ item, onEdit, onDelete, trashed }: ItemDetailProps) {
+function Chip({ icon: Icon, children }: { icon: typeof Folder; children: React.ReactNode }) {
+  return (
+    <span className="flex items-center gap-1.5 h-[26px] px-2.5 rounded-full bg-subtle text-[13px] font-medium text-fg-2">
+      <Icon size={14} className="text-fg-3" />
+      {children}
+    </span>
+  );
+}
+
+function HeaderIcon({ label, onClick, children, className }: { label: string; onClick?: () => void; children: React.ReactNode; className?: string }) {
+  return (
+    <button type="button" title={label} aria-label={label} onClick={onClick} className={cn("w-9 h-9 flex items-center justify-center rounded-lg text-fg-2 hover:bg-hover hover:text-fg cursor-pointer", className)}>
+      {children}
+    </button>
+  );
+}
+
+export function ItemDetail({ item, onEdit, onDuplicate, trashed }: ItemDetailProps) {
   const { data, update, navigate, toast } = useVault();
   const folder = data.folders.find((f) => f.id === item.folderId);
+  const collections = data.collections.filter((c) => item.collectionIds.includes(c.id));
   const linkedSubs = data.subscriptions.filter((s) => (item.type === "card" ? s.cardId === item.id : s.loginId === item.id));
 
   const toggleFavorite = () =>
@@ -217,88 +252,108 @@ export function ItemDetail({ item, onEdit, onDelete, trashed }: ItemDetailProps)
   };
 
   return (
-    <div className="flex flex-col h-full min-h-0">
-      <div className="flex items-center gap-3 px-5 h-16 border-b border-line shrink-0">
-        <ItemIcon item={item} size={36} />
-        <div className="min-w-0 flex-1">
-          <h2 className="text-[15px] font-semibold text-fg truncate">{item.name || t("common.unnamed")}</h2>
-          <div className="flex items-center gap-1.5 text-xs font-medium text-fg-3">
-            {typeLabel(item.type)}
-            {folder && <span>· {folder.name}</span>}
+    <div className="h-full min-h-0 overflow-y-auto">
+      <div className="max-w-[820px] mx-auto px-10 pt-9 pb-10 flex flex-col gap-7">
+        {/* Header */}
+        <div className="flex items-start gap-6">
+          <ItemTile item={item} size={64} className="shadow-[0_2px_6px_rgb(0_0_0/0.15)]" />
+          <div className="min-w-0 flex-1 pt-0.5">
+            <h2 className="text-[26px] leading-8 font-semibold text-fg truncate selectable">{item.name || t("common.unnamed")}</h2>
+            <div className="flex flex-wrap items-center gap-2 mt-2">
+              <Chip icon={TYPE_ICON[item.type]}>{typeLabel(item.type)}</Chip>
+              {folder && <Chip icon={Folder}>{folder.name}</Chip>}
+              {collections.map((c) => (
+                <Chip key={c.id} icon={Library}>
+                  {c.name}
+                </Chip>
+              ))}
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0 pt-2.5">
+            {trashed ? (
+              <>
+                <Button size="sm" variant="danger" icon={Trash2} onClick={trashed.onDelete}>
+                  {t("vault.deleteForever")}
+                </Button>
+                <Button size="sm" icon={ArchiveRestore} onClick={trashed.onRestore}>
+                  {t("vault.restore")}
+                </Button>
+              </>
+            ) : (
+              <>
+                {isTauri && item.type === "login" && item.password && (
+                  <HeaderIcon label={t("item.autotype")} onClick={autotype}>
+                    <Keyboard size={19} />
+                  </HeaderIcon>
+                )}
+                <HeaderIcon label={t(item.favorite ? "item.unfavorite" : "item.favorite")} onClick={toggleFavorite}>
+                  <Star size={20} className={item.favorite ? "text-amber-500 fill-current" : ""} />
+                </HeaderIcon>
+                <HeaderIcon label={t("ui.duplicate")} onClick={onDuplicate}>
+                  <CopyPlus size={19} />
+                </HeaderIcon>
+                <button
+                  type="button"
+                  onClick={onEdit}
+                  className="ml-2 flex items-center gap-2 h-9 px-4 rounded-[10px] bg-subtle hover:bg-selected text-[14.5px] font-medium text-fg cursor-pointer transition-colors"
+                >
+                  <Pencil size={16} /> {t("common.edit")}
+                </button>
+              </>
+            )}
           </div>
         </div>
-        {trashed ? (
-          <>
-            <Button size="sm" variant="danger" icon={Trash2} onClick={trashed.onDelete}>
-              {t("vault.deleteForever")}
-            </Button>
-            <Button size="sm" icon={ArchiveRestore} onClick={trashed.onRestore}>
-              {t("vault.restore")}
-            </Button>
-          </>
-        ) : (
-          <>
-            {isTauri && item.type === "login" && item.password && <IconButton icon={Keyboard} label={t("item.autotype")} onClick={autotype} />}
-            <IconButton
-              icon={Star}
-              label={t(item.favorite ? "item.unfavorite" : "item.favorite")}
-              onClick={toggleFavorite}
-              className={item.favorite ? "text-amber-500 hover:text-amber-600 [&_svg]:fill-current" : ""}
-            />
-            <IconButton icon={Trash2} label={t("vault.moveToTrash")} onClick={onDelete} className="hover:text-red-600" />
-            <Button size="sm" icon={Pencil} onClick={onEdit}>
-              {t("common.edit")}
-            </Button>
-          </>
-        )}
-      </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-5 bg-canvas/50">
-        {item.type === "login" && <LoginSection item={item} />}
-        {item.type === "card" && <CardSection item={item} />}
-        {item.type === "identity" && <IdentitySection item={item} />}
+        <div className="flex flex-col gap-7">
+          {item.type === "login" && <LoginSection item={item} />}
+          {item.type === "card" && <CardSection item={item} />}
+          {item.type === "identity" && <IdentitySection item={item} />}
+          {item.type === "ssh" && <SshSection item={item} />}
 
-        {item.fields.length > 0 && (
-          <Section title={t("item.customFields")}>
-            {item.fields.map((f) => (
-              <DetailRow key={f.id} label={f.label || t("item.field")} value={f.value} secret={f.hidden} />
-            ))}
-          </Section>
-        )}
+          {item.fields.length > 0 && (
+            <Section title={t("item.customFields")}>
+              {item.fields.map((f) => (
+                <DetailRow key={f.id} label={f.label || t("item.field")} value={f.value} secret={f.hidden} />
+              ))}
+            </Section>
+          )}
 
-        {item.notes && (
-          <Section title={t("item.notes")}>
-            <p className="px-4 py-3 text-sm text-fg whitespace-pre-wrap selectable">{item.notes}</p>
-          </Section>
-        )}
+          {item.type === "login" && <PasswordHistory key={item.id} item={item} />}
 
-        <AttachmentsSection item={item} readOnly={!!trashed} />
+          {item.notes && (
+            <Section title={t("item.notes")}>
+              <p className="px-5 py-3.5 text-[14.5px] leading-6 text-fg whitespace-pre-wrap selectable">{item.notes}</p>
+            </Section>
+          )}
 
-        {linkedSubs.length > 0 && (
-          <Section title={t(item.type === "card" ? "item.cardSubs" : "item.linkedSubs")}>
-            {linkedSubs.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                onClick={() => navigate("subscriptions", s.id)}
-                className="flex items-center gap-3 w-full px-4 py-2.5 border-b border-line last:border-b-0 hover:bg-hover cursor-pointer text-left"
-              >
-                <Repeat size={15} className="text-fg-3" />
-                <span className="text-sm font-medium text-fg flex-1 truncate">{s.name}</span>
-                <Badge className={STATUS_STYLE[s.status]}>{statusLabel(s.status)}</Badge>
-                <span className="text-sm font-semibold text-fg tabular-nums">
-                  {formatMoney(s.price, s.currency)}
-                  <span className="text-fg-3 font-medium">/{cycleShort(s.cycle)}</span>
-                </span>
-              </button>
-            ))}
-          </Section>
-        )}
+          <AttachmentsSection item={item} readOnly={!!trashed} />
 
-        <div className="text-[11px] font-medium text-fg-4 px-1 flex flex-col gap-0.5">
-          <span>{t("item.created", { date: formatDate(item.createdAt.slice(0, 10)) })}</span>
-          <span>{t("item.updated", { when: relativeTime(item.updatedAt) })}</span>
-          {item.type === "login" && <span>{t("item.pwChanged", { when: relativeTime(item.passwordUpdatedAt) })}</span>}
+          {linkedSubs.length > 0 && (
+            <Section title={t(item.type === "card" ? "item.cardSubs" : "item.linkedSubs")}>
+              {linkedSubs.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => navigate("subscriptions", s.id)}
+                  className="flex items-center gap-3 w-full px-5 py-3 border-b border-line last:border-b-0 hover:bg-hover cursor-pointer text-left"
+                >
+                  <Repeat size={15} className="text-fg-3" />
+                  <span className="text-sm font-medium text-fg flex-1 truncate">{s.name}</span>
+                  <Badge className={STATUS_STYLE[s.status]}>{statusLabel(s.status)}</Badge>
+                  <span className="text-sm font-semibold text-fg tabular-nums">
+                    {formatMoney(s.price, s.currency)}
+                    <span className="text-fg-3 font-medium">/{cycleShort(s.cycle)}</span>
+                  </span>
+                </button>
+              ))}
+            </Section>
+          )}
+
+          <div className="text-[12px] font-medium text-fg-4 px-1 flex flex-col gap-0.5">
+            <span>{t("item.created", { date: formatDate(item.createdAt.slice(0, 10)) })}</span>
+            <span>{t("item.updated", { when: relativeTime(item.updatedAt) })}</span>
+            {item.type === "login" && <span>{t("item.pwChanged", { when: relativeTime(item.passwordUpdatedAt) })}</span>}
+          </div>
         </div>
       </div>
     </div>

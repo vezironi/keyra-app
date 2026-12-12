@@ -1,7 +1,7 @@
 import type { LanguagePreference } from "@/i18n";
 import type { DateFormat } from "./format";
 
-export type ItemType = "login" | "card" | "note" | "identity";
+export type ItemType = "login" | "card" | "note" | "identity" | "ssh";
 
 export interface CustomField {
   id: string;
@@ -23,6 +23,8 @@ interface BaseItem {
   type: ItemType;
   name: string;
   folderId: string | null;
+  /** An item can sit in any number of collections, unlike folders. */
+  collectionIds: string[];
   favorite: boolean;
   notes: string;
   fields: CustomField[];
@@ -75,7 +77,17 @@ export interface IdentityItem extends BaseItem {
   country: string;
 }
 
-export type VaultItem = LoginItem | CardItem | NoteItem | IdentityItem;
+export interface SshKeyItem extends BaseItem {
+  type: "ssh";
+  privateKey: string;
+  publicKey: string;
+  /** "SHA256:…" of the public key, computed when the key is saved. */
+  fingerprint: string;
+  /** e.g. "ssh-ed25519", read from the public key. */
+  keyType: string;
+}
+
+export type VaultItem = LoginItem | CardItem | NoteItem | IdentityItem | SshKeyItem;
 
 /** A deleted item kept in the trash for 30 days. */
 export type TrashedItem = VaultItem & { deletedAt: string };
@@ -84,6 +96,17 @@ export interface Folder {
   id: string;
   name: string;
 }
+
+export type Collection = Folder;
+
+/** What the vault list shows; picked in the sidebar. */
+export type VaultFilter =
+  | { kind: "all" }
+  | { kind: "favorites" }
+  | { kind: "type"; type: ItemType }
+  | { kind: "folder"; id: string | null }
+  | { kind: "collection"; id: string }
+  | { kind: "trash" };
 
 export type BillingCycle = "weekly" | "monthly" | "quarterly" | "semiannual" | "yearly" | "custom";
 export type SubscriptionStatus = "active" | "trial" | "paused" | "cancelled";
@@ -171,6 +194,7 @@ export interface VaultData {
   version: 1;
   items: VaultItem[];
   folders: Folder[];
+  collections: Collection[];
   subscriptions: Subscription[];
   categories: string[];
   settings: Settings;
