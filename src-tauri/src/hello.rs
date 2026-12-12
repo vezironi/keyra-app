@@ -4,6 +4,9 @@
 //! user account) and stored next to the vault. Unwrapping it is gated behind a
 //! Windows Hello prompt (PIN, fingerprint or face). The master password keeps
 //! working as before; Hello is only a shortcut to the same key.
+//!
+//! In account mode the wrapped key is the account's vault key, and the mode at
+//! unlock is decided by which file exists (`account.keyra` wins).
 
 use std::fs;
 use std::path::PathBuf;
@@ -73,7 +76,7 @@ pub async fn hello_status(app: AppHandle) -> Result<HelloStatus, String> {
 
 #[tauri::command]
 pub async fn hello_enable(app: AppHandle, window: WebviewWindow, state: State<'_, VaultState>, message: String) -> Result<(), String> {
-    let key = vault::session_key(&state).ok_or("vault_locked")?;
+    let key = vault::hello_key(&state, crate::account::cache::exists(&app)?)?;
     verify(&window, message).await?;
     let blob = platform::protect(key.as_ref())?;
     fs::write(key_path(&app)?, blob).map_err(|e| format!("write_failed:{e}"))
@@ -94,7 +97,13 @@ pub async fn hello_unlock(app: AppHandle, window: WebviewWindow, state: State<'_
     let blob = fs::read(&path).map_err(|e| format!("read_failed:{e}"))?;
     let raw = platform::unprotect(&blob)?;
     let key: [u8; 32] = raw.as_slice().try_into().map_err(|_| "hello_invalid")?;
-    vault::unlock_with_key(&app, &state, Zeroizing::new(key)).map_err(|e| {
+    let key = Zeroizing::new(key);
+    let opened = if crate::account::cache::exists(&app)? {
+        crate::account::cache::unlock_with_vault_key(&app, &state, key)
+    } else {
+        vault::unlock_with_key(&app, &state, key)
+    };
+    opened.map_err(|e| {
         // A key that no longer opens the vault is useless; make the user re-enable Hello.
         if e == "wrong_password" {
             forget(&app);

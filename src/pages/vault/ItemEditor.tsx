@@ -1,11 +1,12 @@
 import { useState } from "react";
-import { Dices, Eye, EyeOff, Plus, X } from "lucide-react";
-import type { CardColor, CardItem, CustomField, IdentityItem, LoginItem, VaultItem } from "../../lib/types";
+import { Check, Dices, Eye, EyeOff, Library, Plus, Trash2, X } from "lucide-react";
+import type { CardColor, CardItem, CustomField, IdentityItem, LoginItem, SshKeyItem, VaultItem } from "../../lib/types";
 import { useVault } from "../../lib/store";
 import { DEMO_LIMITS, demoLimitReached } from "../../lib/demo";
 import { cn, detectCardBrand, luhnValid, nowIso, uid } from "../../lib/format";
 import { defaultGeneratorOptions, generatePassword, passwordStrength, strengthColor, strengthLabel } from "../../lib/password";
 import { parseTotp } from "../../lib/totp";
+import { fingerprint, parsePublicKey } from "../../lib/ssh";
 import { Button, DatePicker, Field, IconButton, Input, SecretInput, Select, Textarea, Toggle } from "@/components/kit";
 import { CARD_GRADIENTS, CardVisual, typeLabel } from "../../components/visuals";
 import { getLocale, t, type TKey } from "@/i18n";
@@ -15,14 +16,16 @@ interface Props {
   isNew: boolean;
   onCancel: () => void;
   onSaved: (item: VaultItem) => void;
+  /** Moves the item to the trash; absent for new items. */
+  onDelete?: () => void;
 }
 
-export function ItemEditor({ initial, isNew, onCancel, onSaved }: Props) {
+export function ItemEditor({ initial, isNew, onCancel, onSaved, onDelete }: Props) {
   const { data, update, toast } = useVault();
   const [draft, setDraft] = useState<VaultItem>(initial);
   const set = (patch: Partial<VaultItem>) => setDraft((d) => ({ ...d, ...patch }) as VaultItem);
 
-  const save = () => {
+  const save = async () => {
     if (!draft.name.trim()) return toast(t("item.nameRequired"), "error");
     if (isNew && demoLimitReached(data, "items")) return toast(t("demo.limitItems", { count: DEMO_LIMITS.items }), "error");
     let item = { ...draft, name: draft.name.trim(), updatedAt: nowIso() } as VaultItem;
@@ -34,20 +37,30 @@ export function ItemEditor({ initial, isNew, onCancel, onSaved }: Props) {
         item.passwordUpdatedAt = nowIso();
       }
     }
+    if (item.type === "ssh") {
+      const key = parsePublicKey(item.publicKey);
+      item = { ...item, publicKey: item.publicKey.trim(), keyType: key?.keyType ?? "", fingerprint: key ? await fingerprint(key) : "" };
+    }
+    const saved = item;
     update((d) => ({
       ...d,
-      items: isNew ? [...d.items, item] : d.items.map((i) => (i.id === item.id ? item : i)),
+      items: isNew ? [...d.items, saved] : d.items.map((i) => (i.id === saved.id ? saved : i)),
     }));
     toast(t(isNew ? "item.added" : "item.saved"), "success");
-    onSaved(item);
+    onSaved(saved);
   };
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      <div className="flex items-center gap-3 px-5 h-16 border-b border-line shrink-0">
-        <h2 className="text-[15px] font-semibold text-fg flex-1">
+      <div className="flex items-center gap-2 px-8 h-16 border-b border-line shrink-0 bg-surface">
+        <h2 className="text-[17px] font-semibold text-fg flex-1">
           {isNew ? t("item.newTitle", { type: typeLabel(draft.type).toLocaleLowerCase(getLocale()) }) : t("item.editTitle")}
         </h2>
+        {onDelete && (
+          <Button size="sm" variant="ghost" icon={Trash2} onClick={onDelete} className="text-red-600 hover:text-red-700">
+            {t("vault.moveToTrash")}
+          </Button>
+        )}
         <Button size="sm" onClick={onCancel}>
           {t("common.cancel")}
         </Button>
@@ -57,7 +70,7 @@ export function ItemEditor({ initial, isNew, onCancel, onSaved }: Props) {
       </div>
 
       <form
-        className="flex-1 min-h-0 overflow-y-auto p-5 flex flex-col gap-4"
+        className="flex-1 min-h-0 overflow-y-auto px-8 py-6 flex flex-col gap-4 max-w-[820px] w-full mx-auto"
         onSubmit={(e) => {
           e.preventDefault();
           save();
@@ -85,6 +98,33 @@ export function ItemEditor({ initial, isNew, onCancel, onSaved }: Props) {
         {draft.type === "login" && <LoginFields item={draft} set={set} />}
         {draft.type === "card" && <CardFields item={draft} set={set} />}
         {draft.type === "identity" && <IdentityFields item={draft} set={set} />}
+        {draft.type === "ssh" && <SshFields item={draft} set={set} />}
+
+        {data.collections.length > 0 && (
+          <div className="flex flex-col gap-1.5">
+            <span className="text-xs font-semibold text-fg-2">{t("ui.collections")}</span>
+            <div className="flex flex-wrap gap-2">
+              {data.collections.map((c) => {
+                const on = draft.collectionIds.includes(c.id);
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => set({ collectionIds: on ? draft.collectionIds.filter((x) => x !== c.id) : [...draft.collectionIds, c.id] })}
+                    className={cn(
+                      "flex items-center gap-1.5 h-8 px-3 rounded-full border text-[13px] font-medium cursor-pointer transition-colors",
+                      on ? "bg-brand/10 border-brand/40 text-brand" : "border-line-strong text-fg-2 hover:bg-hover",
+                    )}
+                  >
+                    {on ? <Check size={14} /> : <Library size={14} />}
+                    {c.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <CustomFields fields={draft.fields} onChange={(fields) => set({ fields })} />
 
@@ -261,6 +301,27 @@ function IdentityFields({ item, set }: Setter<IdentityItem>) {
       {text("postalCode", "item.postalCode")}
       {text("country", "item.country")}
     </div>
+  );
+}
+
+function SshFields({ item, set }: Setter<SshKeyItem>) {
+  const invalid = item.publicKey.trim() !== "" && !parsePublicKey(item.publicKey);
+  return (
+    <>
+      <Field label={t("ui.publicKey")} hint={invalid ? <span className="text-red-600">{t("ui.sshInvalid")}</span> : undefined}>
+        <Textarea value={item.publicKey} onChange={(e) => set({ publicKey: e.target.value })} className="font-mono text-xs min-h-20" spellCheck={false} placeholder="ssh-ed25519 AAAA… user@host" />
+      </Field>
+      <Field label={t("ui.privateKey")}>
+        <Textarea
+          value={item.privateKey}
+          onChange={(e) => set({ privateKey: e.target.value })}
+          className="font-mono text-xs min-h-40"
+          spellCheck={false}
+          autoComplete="off"
+          placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+        />
+      </Field>
+    </>
   );
 }
 

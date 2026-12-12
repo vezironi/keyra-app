@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "build:demo": "tsc && vite build --mode demo --base /demo/ --outDir ../keyra-web/public/demo --emptyOutDir",
     "preview": "vite preview",
+    "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -30,7 +31,9 @@
     "cmdk": "^1.1.1",
     "cn": "^0.4.0",
     "date-fns": "^4.4.0",
+    "jspdf": "^4.2.1",
     "lucide-react": "^1.54.0",
+    "qrcode": "^1.5.4",
     "radix-ui": "^1.7.0",
     "react": "^19.1.0",
     "react-day-picker": "^10.0.2",
@@ -44,11 +47,13 @@
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/cli": "^2",
     "@types/node": "^26.6.5",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.8",
     "@types/react-dom": "^19.1.6",
     "@vitejs/plugin-react": "^6.0.2",
     "tailwindcss": "^4.3.3",
     "typescript": "~6.0.3",
-    "vite": "^8.0.16"
+    "vite": "^8.0.16",
+    "vitest": "^5.1.2"
   }
 }

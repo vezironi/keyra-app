@@ -158,3 +158,13 @@ export const formatPercent = (ratio: number) => new Intl.NumberFormat(getLocale(
 
 export const formatMonth = (key: string, style: "short" | "long" = "short") =>
   new Intl.DateTimeFormat(getLocale(), style === "short" ? { month: "short" } : { month: "long", year: "numeric" }).format(new Date(`${key.slice(0, 7)}-01T00:00:00`));
+
+/** "now", "2m ago", "3h ago"… for recent moments (e.g. the last save). */
+export function relativeSince(ms: number): string {
+  const sec = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  const rtf = new Intl.RelativeTimeFormat(getLocale(), { numeric: "auto", style: "narrow" });
+  if (sec < 60) return rtf.format(0, "second");
+  if (sec < 3600) return rtf.format(-Math.floor(sec / 60), "minute");
+  if (sec < 86_400) return rtf.format(-Math.floor(sec / 3600), "hour");
+  return rtf.format(-Math.floor(sec / 86_400), "day");
+}

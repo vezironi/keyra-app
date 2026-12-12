@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { AlertTriangle, Fingerprint, FlaskConical, Loader2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Fingerprint, FlaskConical, HardDrive, Info, Loader2, LogIn, UserPlus } from "lucide-react";
 import { Button, Field, SecretInput } from "@/components/kit";
 import { api, errorMessage } from "../lib/api";
 import { emptyVault } from "../lib/defaults";
@@ -8,25 +8,46 @@ import { cn } from "../lib/format";
 import { LogoMark } from "../components/Logo";
 import { t } from "@/i18n";
 import { DEMO_PASSWORD, TEST_PASSWORD, isDemo, testVault } from "../lib/demo";
+import { ChoiceButton } from "./account/common";
+
+/** An account flow started from the lock screen; recovery carries the account's email and server. */
+export type LockAction = { flow: "signin" } | { flow: "signup" } | { flow: "recover"; email: string; server: string };
 
 interface Props {
   mode: "setup" | "unlock";
   onUnlocked: (json: string) => void;
   /** The vault on disk is the test account (mirrored before unlock), so its password can be shown. */
   testAccount?: boolean;
+  /** Unlock opens the account cache (`account_unlock`) instead of the local vault. */
+  account?: boolean;
+  /** Opens sign-in, sign-up or recovery (not offered in the web demo). */
+  onAccount?: (action: LockAction) => void;
+  /** A one-time notice (e.g. Windows Hello was turned off by a rolled-back link). */
+  notice?: string;
 }
 
-export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
+export function LockScreen({ mode, onUnlocked, testAccount, account, onAccount, notice }: Props) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [hello, setHello] = useState(false);
   const strength = passwordStrength(password);
+  /** First run: pick local vault / sign in / sign up before the local setup form. */
+  const [choosing, setChoosing] = useState(mode === "setup" && !!onAccount && !isDemo);
+  const [who, setWho] = useState<{ email: string; server: string } | null>(null);
 
   useEffect(() => {
     if (mode === "unlock") api.helloStatus().then((s) => setHello(s.enabled)).catch(() => {});
   }, [mode]);
+
+  useEffect(() => {
+    if (mode !== "unlock" || !account) return;
+    api.account
+      .status()
+      .then((s) => s.email && setWho({ email: s.email, server: s.server ?? "" }))
+      .catch(() => {});
+  }, [mode, account]);
 
   const unlockWithHello = async () => {
     setError("");
@@ -54,7 +75,7 @@ export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
         await api.create(password, json);
         onUnlocked(json);
       } else {
-        onUnlocked(await api.unlock(password));
+        onUnlocked(await (account ? api.account.unlock(password) : api.unlock(password)));
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -80,20 +101,54 @@ export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
     }
   };
 
-  const showTest = !isDemo && (mode === "setup" || testAccount);
+  const showTest = !isDemo && !account && (mode === "setup" || testAccount);
+
+  if (choosing && onAccount)
+    return (
+      <div className="h-full flex items-center justify-center p-6 bg-canvas">
+        <div className="w-full max-w-sm flex flex-col animate-pop-in">
+          <div className="w-11 h-11 rounded-xl bg-primary text-primary-fg flex items-center justify-center mb-5">
+            <LogoMark size={24} />
+          </div>
+          <h1 className="text-2xl font-bold text-fg tracking-tight">{t("lock.welcome")}</h1>
+          <p className="text-sm font-medium text-fg-3 mt-1">{t("lock.welcomeDesc")}</p>
+          <div className="flex flex-col gap-2.5 mt-6 rounded-xl border border-line bg-surface p-5">
+            <ChoiceButton primary icon={HardDrive} title={t("lock.createLocal")} description={t("lock.choiceLocal")} onClick={() => setChoosing(false)} />
+            <ChoiceButton icon={LogIn} title={t("lock.signIn")} description={t("lock.choiceAccount")} onClick={() => onAccount({ flow: "signin" })} />
+            <ChoiceButton icon={UserPlus} title={t("lock.signUp")} onClick={() => onAccount({ flow: "signup" })} />
+          </div>
+          <p className="text-[11px] font-medium text-fg-4 mt-4 text-center">{t("lock.footer")}</p>
+        </div>
+      </div>
+    );
 
   return (
     <div className="h-full flex items-center justify-center p-6 bg-canvas">
       <form onSubmit={submit} className="w-full max-w-sm flex flex-col animate-pop-in">
-        <div className="w-11 h-11 rounded-xl bg-primary text-primary-fg flex items-center justify-center mb-5">
-          <LogoMark size={24} />
+        <div className="flex items-center justify-between mb-5">
+          <div className="w-11 h-11 rounded-xl bg-primary text-primary-fg flex items-center justify-center">
+            <LogoMark size={24} />
+          </div>
+          {mode === "setup" && onAccount && !isDemo && (
+            <Button type="button" icon={ArrowLeft} size="sm" onClick={() => setChoosing(true)} disabled={busy}>
+              {t("onboard.back")}
+            </Button>
+          )}
         </div>
         <h1 className="text-2xl font-bold text-fg tracking-tight">{t(mode === "setup" ? "lock.welcome" : "lock.locked")}</h1>
         <p className="text-sm font-medium text-fg-3 mt-1">
           {mode === "setup"
             ? t("lock.setupDesc")
-            : t("lock.unlockDesc")}
+            : account && who
+              ? t("lock.accountAs", { email: who.email })
+              : t("lock.unlockDesc")}
         </p>
+        {notice && (
+          <div className="flex gap-2.5 mt-4 rounded-lg bg-subtle p-3 text-xs font-medium text-fg-2">
+            <Info size={15} className="shrink-0 mt-px" />
+            <span>{notice}</span>
+          </div>
+        )}
 
         <div className="flex flex-col gap-4 mt-6 rounded-xl border border-line bg-surface p-5">
           <Field label={t("lock.master")}>
@@ -134,6 +189,16 @@ export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
                 {t("lock.helloUnlock")}
               </Button>
             </>
+          )}
+          {mode === "unlock" && onAccount && !isDemo && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => (account ? onAccount({ flow: "recover", email: who?.email ?? "", server: who?.server ?? "" }) : onAccount({ flow: "signin" }))}
+              className="self-center text-xs font-semibold text-fg-3 hover:text-fg cursor-pointer"
+            >
+              {t(account ? "lock.forgot" : "lock.signIn")}
+            </button>
           )}
         </div>
         {showTest && (

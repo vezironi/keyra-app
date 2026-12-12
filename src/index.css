@@ -5,30 +5,34 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 /*
- * Palette follows the Mazlum admin panel: a neutral (gray) scale, Manrope,
- * a dark primary and a bordered, rounded content surface.
+ * A macOS-style three-pane look: a tinted sidebar, a white list and a light
+ * gray detail pane with white grouped cards; blue is the only accent.
  *
  * shadcn/ui tokens (--background, --primary, --border, …) and Keyra's own
- * semantic tokens (--canvas, --surface, --fg-*, …) are defined from the same
- * neutral scale so both families of classes always agree.
+ * semantic tokens (--canvas, --surface, --fg-*, …) are defined together so both
+ * families of classes always agree.
  */
 :root {
   color-scheme: light;
-  --app-font: "Manrope Variable";
+  --app-font: "Inter Variable";
   --radius: 0.5rem;
 
   /* Keyra tokens */
-  --canvas: var(--color-neutral-50);
+  --canvas: #ebeaef;
   --surface: #ffffff;
-  --subtle: var(--color-neutral-100);
-  --hover: color-mix(in oklab, var(--color-neutral-200) 50%, transparent);
-  --line: var(--color-neutral-200);
-  --line-strong: color-mix(in oklab, var(--color-neutral-300) 70%, transparent);
-  --fg: var(--color-neutral-900);
-  --fg-2: var(--color-neutral-600);
-  --fg-3: var(--color-neutral-500);
-  --fg-4: var(--color-neutral-400);
-  --primary-hover: var(--color-neutral-700);
+  --pane: #f3f3f5;
+  --subtle: #ececee;
+  --hover: rgb(0 0 0 / 0.045);
+  --selected: #d9d8dd;
+  --line: #e2e2e4;
+  --line-strong: #d4d4d8;
+  --fg: #1d1d1f;
+  --fg-2: #3c3c43;
+  --fg-3: #86868b;
+  --fg-4: #aeaeb2;
+  --brand: #2052cf;
+  --primary-hover: #1a46b5;
+  --link: #2052cf;
   --bar: var(--color-neutral-800);
   /* Two-series comparison charts (validated for CVD separation and 3:1 contrast). */
   --series-1: #2a78d6;
@@ -41,22 +45,22 @@
   --card-foreground: var(--fg);
   --popover: var(--surface);
   --popover-foreground: var(--fg);
-  --primary: var(--color-neutral-900);
-  --primary-foreground: var(--color-neutral-50);
-  --secondary: var(--color-neutral-100);
-  --secondary-foreground: var(--color-neutral-900);
-  --muted: var(--color-neutral-100);
-  --muted-foreground: var(--color-neutral-500);
-  --accent: var(--color-neutral-100);
-  --accent-foreground: var(--color-neutral-900);
+  --primary: var(--brand);
+  --primary-foreground: #ffffff;
+  --secondary: var(--subtle);
+  --secondary-foreground: var(--fg);
+  --muted: var(--subtle);
+  --muted-foreground: var(--fg-3);
+  --accent: var(--subtle);
+  --accent-foreground: var(--fg);
   --destructive: var(--color-red-600);
   --border: var(--line);
   --input: var(--line-strong);
-  --ring: var(--color-neutral-400);
+  --ring: color-mix(in oklab, var(--brand) 60%, transparent);
 }
 
 /* Font picked in Settings → Appearance (set as data-font on <html>). */
-[data-font="inter"] { --app-font: "Inter Variable"; }
+[data-font="manrope"] { --app-font: "Manrope Variable"; }
 [data-font="montserrat"] { --app-font: "Montserrat Variable"; }
 [data-font="jakarta"] { --app-font: "Plus Jakarta Sans Variable"; }
 [data-font="dmsans"] { --app-font: "DM Sans Variable"; }
@@ -64,31 +68,26 @@
 .dark {
   color-scheme: dark;
 
-  --canvas: var(--color-neutral-950);
-  --surface: #0d0d0d;
-  --subtle: var(--color-neutral-800);
-  --hover: color-mix(in oklab, #ffffff 7%, transparent);
-  --line: #1f1f1f;
-  --line-strong: var(--color-neutral-800);
-  --fg: var(--color-neutral-50);
-  --fg-2: var(--color-neutral-300);
-  --fg-3: var(--color-neutral-400);
-  --fg-4: var(--color-neutral-500);
-  --primary-hover: var(--color-neutral-200);
+  --canvas: #202023;
+  --surface: #18181a;
+  --pane: #111113;
+  --subtle: #2a2a2e;
+  --hover: rgb(255 255 255 / 0.06);
+  --selected: #323236;
+  --line: #2a2a2d;
+  --line-strong: #3a3a3e;
+  --fg: #f5f5f7;
+  --fg-2: #d1d1d6;
+  --fg-3: #98989d;
+  --fg-4: #6e6e73;
+  --brand: #3a6ff0;
+  --primary-hover: #5483f3;
+  --link: #6d97f5;
   --bar: var(--color-neutral-300);
   --series-1: #3987e5;
   --series-2: #d95926;
 
-  --primary: var(--color-neutral-50);
-  --primary-foreground: var(--color-neutral-900);
-  --secondary: var(--color-neutral-800);
-  --secondary-foreground: var(--color-neutral-50);
-  --muted: var(--color-neutral-800);
-  --muted-foreground: var(--color-neutral-400);
-  --accent: var(--color-neutral-800);
-  --accent-foreground: var(--color-neutral-50);
   --destructive: var(--color-red-400);
-  --ring: var(--color-neutral-500);
 }
 
 @theme inline {
@@ -97,6 +96,10 @@
 
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
+  --color-pane: var(--pane);
+  --color-selected: var(--selected);
+  --color-brand: var(--brand);
+  --color-link: var(--link);
   --color-subtle: var(--subtle);
   --color-hover: var(--hover);
   --color-line: var(--line);

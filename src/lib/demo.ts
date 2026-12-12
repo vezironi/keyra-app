@@ -1,4 +1,4 @@
-import type { BillingCycle, CardItem, IdentityItem, LoginItem, NoteItem, Subscription, SubscriptionStatus, SubscriptionUsage, VaultData, VaultItem } from "./types";
+import type { BillingCycle, CardItem, IdentityItem, LoginItem, NoteItem, SshKeyItem, Subscription, SubscriptionStatus, SubscriptionUsage, VaultData, VaultItem } from "./types";
 import { emptyVault } from "./defaults";
 import { toDateKey } from "./format";
 import { getLanguage } from "@/i18n";
@@ -56,6 +56,7 @@ function base(name: string, extra: { favorite?: boolean; folderId?: string | nul
     id: id(),
     name,
     folderId: extra.folderId ?? null,
+    collectionIds: [] as string[],
     favorite: extra.favorite ?? false,
     notes: extra.notes ?? "",
     fields: [],
@@ -188,7 +189,22 @@ export function demoVault(): VaultData {
     country: L("Türkiye", "Türkiye"),
   };
 
-  const items: VaultItem[] = [github, google, netflixLogin, spotifyLogin, slack, router, openai, card1, card2, note, identity];
+  const infra = { id: id(), name: L("Altyapı", "Infrastructure") };
+  const finance = { id: id(), name: L("Finans", "Finance") };
+
+  const deployKey: SshKeyItem = {
+    ...base(L("Sunucu dağıtım anahtarı", "Deploy key"), { folderId: work.id }),
+    type: "ssh",
+    keyType: "ssh-ed25519",
+    publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl deploy@keyra.demo",
+    fingerprint: "SHA256:dcaxx7ONjzozZUQx3Ss2jcQ4bJmYlb1pvq8L0yQkV8E",
+    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nDEMO-ONLY-NOT-A-REAL-KEY\n-----END OPENSSH PRIVATE KEY-----",
+  };
+  github.collectionIds = [infra.id];
+  deployKey.collectionIds = [infra.id];
+  card1.collectionIds = [finance.id];
+
+  const items: VaultItem[] = [github, google, netflixLogin, spotifyLogin, slack, router, openai, card1, card2, note, identity, deployKey];
 
   const subscriptions: Subscription[] = [
     sub("Netflix", "https://netflix.com", cat(0), "Standard", 229.99, "TRY", "monthly", 8, { usage: "often", cardId: card1.id, loginId: netflixLogin.id }),
@@ -209,6 +225,7 @@ export function demoVault(): VaultData {
     settings: { ...v.settings, autoLockMinutes: 0 },
     items,
     folders: [work, personal],
+    collections: [finance, infra],
     subscriptions,
     // A recent breach check so the security report has something to show.
     breaches: { [netflixLogin.id]: { at: daysAgo(1), count: 1843 }, [spotifyLogin.id]: { at: daysAgo(1), count: 1843 } },

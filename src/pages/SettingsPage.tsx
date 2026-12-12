@@ -1,26 +1,28 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
-import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserX, X, type LucideIcon } from "lucide-react";
+import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserRound, UserX, X, type LucideIcon } from "lucide-react";
 import type { AppFont, Settings } from "@/lib/types";
-import { useVault } from "@/lib/store";
+import { needsRelogin, useVault } from "@/lib/store";
 import { api, errorMessage, isTauri, BROWSER_PORT, CHROME_STORE_URL, type BrowserClient } from "@/lib/api";
 import { migrate } from "@/lib/defaults";
 import { mergeImport, parseExport, type ImportSource, type ParsedImport } from "@/lib/importers";
-import { writeAutoBackup } from "@/lib/backup";
+import { attachmentIds, writeAutoBackup } from "@/lib/backup";
 import { findUpdate, promptUpdate } from "@/lib/updater";
 import { getVersion } from "@tauri-apps/api/app";
 import { fetchRates } from "@/lib/rates";
 import { openExternal } from "@/pages/vault/ItemDetail";
+import { AccountSection, CoffeeRow } from "@/pages/account/AccountSection";
 import { reconcile } from "@/lib/subscriptions";
 import { cn, formatDate, relativeTime, todayKey, type DateFormat } from "@/lib/format";
 import { LANGUAGES, detectLanguage, t, type TKey } from "@/i18n";
 import { Switch } from "@/components/ui/switch";
 import { Button, ConfirmModal, Field, IconButton, Input, Modal, SecretInput, Segmented, Select } from "@/components/kit";
 
-type SectionId = "general" | "appearance" | "notifications" | "security" | "desktop" | "browser" | "subscriptions" | "backup";
+type SectionId = "account" | "general" | "appearance" | "notifications" | "security" | "desktop" | "browser" | "subscriptions" | "backup";
 
 const SECTIONS: { id: SectionId; icon: LucideIcon }[] = [
+  { id: "account", icon: UserRound },
   { id: "general", icon: SlidersHorizontal },
   { id: "appearance", icon: Palette },
   { id: "notifications", icon: Bell },
@@ -106,10 +108,11 @@ export function SettingsPage() {
             </div>
 
             <div className="flex-1">
+              {section === "account" && <AccountSection />}
               {section === "general" && <GeneralSection draft={draft} set={set} />}
               {section === "appearance" && <AppearanceSection draft={draft} set={set} />}
               {section === "notifications" && <NotificationsSection draft={draft} set={set} />}
-              {section === "security" && <SecuritySection draft={draft} set={set} />}
+              {section === "security" && <SecuritySection draft={draft} set={set} toAccount={() => setSection("account")} />}
               {section === "desktop" && <DesktopSection draft={draft} set={set} />}
               {section === "browser" && <BrowserSection draft={draft} set={set} />}
               {section === "subscriptions" && <SubscriptionsSection draft={draft} setDraft={setDraft} set={set} />}
@@ -249,7 +252,10 @@ function NotificationsSection({ draft: { settings: s }, set }: SectionProps) {
   );
 }
 
-function SecuritySection({ draft: { settings: s }, set }: SectionProps) {
+function SecuritySection({ draft: { settings: s }, set, toAccount }: SectionProps & { toAccount: () => void }) {
+  const { mode } = useVault();
+  // Account mode: the master password and the deletion are the account's (Settings -> Account).
+  const account = mode === "account";
   const [pwModal, setPwModal] = useState(false);
   const [deleteModal, setDeleteModal] = useState(false);
   return (
@@ -269,13 +275,13 @@ function SecuritySection({ draft: { settings: s }, set }: SectionProps) {
         />
       </Row>
       <Row label={t("settings.security.master")} description={t("settings.security.masterDesc")}>
-        <Button icon={KeyRound} onClick={() => setPwModal(true)}>
+        <Button icon={KeyRound} onClick={() => (account ? toAccount() : setPwModal(true))}>
           {t("settings.security.change")}
         </Button>
       </Row>
-      <Row label={t("settings.security.deleteAccount")} description={t("settings.security.deleteAccountDesc")}>
-        <Button variant="danger" icon={UserX} onClick={() => setDeleteModal(true)}>
-          {t("settings.security.deleteButton")}
+      <Row label={t("settings.security.deleteAccount")} description={account ? t("settings.account.delete.desc") : t("settings.security.deleteAccountDesc")}>
+        <Button variant="danger" icon={UserX} onClick={() => (account ? toAccount() : setDeleteModal(true))}>
+          {account ? t("settings.account.delete.button") : t("settings.security.deleteButton")}
         </Button>
       </Row>
       <HelloRow />
@@ -389,6 +395,7 @@ function DesktopSection({ draft: { settings: s }, set }: SectionProps) {
   return (
     <>
       <UpdateRow />
+      <CoffeeRow />
       <Row label={t("settings.desktop.autoUpdate")} description={t("settings.desktop.autoUpdateDesc")}>
         <Switch checked={s.autoUpdate} onCheckedChange={(autoUpdate) => set({ autoUpdate })} />
       </Row>
@@ -589,7 +596,7 @@ function SubscriptionsSection({ draft, setDraft, set }: SectionProps & { setDraf
 }
 
 function BackupSection({ draft: { settings: s }, set }: SectionProps) {
-  const { data, update, replaceData, toast } = useVault();
+  const { data, update, replaceData, toast, mode, saveNow, sync } = useVault();
   const [importPath, setImportPath] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
@@ -608,10 +615,13 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
   const backupNow = async () => {
     setBackingUp(true);
     try {
-      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep);
+      // Account mode exports the cache file: write pending edits into it first.
+      if (mode === "account") await saveNow();
+      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep, mode === "account" ? { data } : undefined);
       update((d) => ({ ...d, lastAutoBackup: at }));
       toast(t("settings.backup.autoDone"), "success");
     } catch (e) {
+      if (needsRelogin(e)) sync.requireRelogin();
       toast(errorMessage(e), "error");
     } finally {
       setBackingUp(false);
@@ -632,9 +642,17 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
     try {
       const path = await saveDialog({ defaultPath: `keyra-${t("settings.backup.fileSlug")}-${todayKey()}.keyra`, filters });
       if (!path) return;
-      await api.exportTo(path);
-      toast(t("settings.backup.exported"), "success");
+      if (mode === "account") {
+        await saveNow();
+        const { missing } = await api.account.exportTo(path, attachmentIds(data));
+        if (missing.length) toast(t("settings.backup.exportedMissing", { count: missing.length }), "error");
+        else toast(t("settings.backup.exported"), "success");
+      } else {
+        await api.exportTo(path);
+        toast(t("settings.backup.exported"), "success");
+      }
     } catch (e) {
+      if (needsRelogin(e)) sync.requireRelogin();
       toast(errorMessage(e), "error");
     }
   };
@@ -655,8 +673,10 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
           {t("settings.backup.exportButton")}
         </Button>
       </Row>
-      <Row label={t("settings.backup.import")} description={t("settings.backup.importDesc")}>
-        <Button icon={Upload} onClick={pickImport} disabled={!isTauri}>
+      {/* Account mode: a restore would replace the synced vault (and delete everything on the
+          server), so it is not offered; the description says how to do it instead. */}
+      <Row label={t("settings.backup.import")} description={t(mode === "account" ? "settings.backup.importAccount" : "settings.backup.importDesc")}>
+        <Button icon={Upload} onClick={pickImport} disabled={!isTauri || mode === "account"}>
           {t("settings.backup.importButton")}
         </Button>
       </Row>

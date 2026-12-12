@@ -1,4 +1,4 @@
-import type { CardItem, IdentityItem, ItemType, LoginItem, NoteItem, Subscription, VaultData, VaultItem } from "./types";
+import type { CardItem, IdentityItem, ItemType, LoginItem, NoteItem, SshKeyItem, Subscription, VaultData, VaultItem } from "./types";
 import { defaultCategories } from "./subscriptions";
 import { nowIso, todayKey, uid } from "./format";
 import { getLanguage, t } from "@/i18n";
@@ -8,6 +8,7 @@ export function emptyVault(): VaultData {
     version: 1,
     items: [],
     folders: [],
+    collections: [],
     subscriptions: [],
     categories: defaultCategories(),
     notified: [],
@@ -29,7 +30,7 @@ export function emptyVault(): VaultData {
       sidebarCollapsed: false,
       language: "system",
       dateFormat: "long",
-      font: "manrope",
+      font: "inter",
       autoBackupDays: 0,
       autoBackupDir: "",
       autoBackupKeep: 10,
@@ -51,8 +52,10 @@ export function migrate(raw: Partial<VaultData>): VaultData {
     categories: raw.categories?.length ? raw.categories : base.categories,
     notified: raw.notified ?? [],
     breaches: raw.breaches ?? {},
-    trash: raw.trash ?? [],
-    items: (raw.items ?? []).map((i) => ({ ...i, attachments: i.attachments ?? [] })),
+    folders: (raw.folders ?? []).map((f) => ({ ...f, updatedAt: f.updatedAt ?? nowIso() })),
+    collections: (raw.collections ?? []).map((c) => ({ ...c, updatedAt: c.updatedAt ?? nowIso() })),
+    trash: (raw.trash ?? []).map((i) => ({ ...i, attachments: i.attachments ?? [], collectionIds: i.collectionIds ?? [] })),
+    items: (raw.items ?? []).map((i) => ({ ...i, attachments: i.attachments ?? [], collectionIds: i.collectionIds ?? [] })),
     subscriptions: (raw.subscriptions ?? []).map((x) => ({ ...x, usage: x.usage ?? "" })),
     settings: { ...base.settings, ...raw.settings, rates: { ...base.settings.rates, ...raw.settings?.rates } },
   } as VaultData;
@@ -63,6 +66,7 @@ export function newItem(type: ItemType, folderId: string | null = null): VaultIt
     id: uid(),
     name: "",
     folderId,
+    collectionIds: [] as string[],
     favorite: false,
     notes: "",
     fields: [],
@@ -98,6 +102,8 @@ export function newItem(type: ItemType, folderId: string | null = null): VaultIt
       } satisfies CardItem;
     case "note":
       return { ...base, type } satisfies NoteItem;
+    case "ssh":
+      return { ...base, type, privateKey: "", publicKey: "", fingerprint: "", keyType: "" } satisfies SshKeyItem;
     case "identity":
       return {
         ...base,

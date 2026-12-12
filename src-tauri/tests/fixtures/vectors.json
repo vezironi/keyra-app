@@ -1,0 +1,47 @@
+{
+  "kdf": {
+    "m": 65536,
+    "t": 3,
+    "p": 1
+  },
+  "password": "correct horse battery staple",
+  "salt": "AAECAwQFBgcICQoLDA0ODw==",
+  "vaultKey": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+  "recoveryCodeBytes": "QEFCQ0RFRkdISUpLTE1OTw==",
+  "master": "DRo8ZSPI8G5OCvnFFapbVEjP69aDjy1Sw9i2743cPC4=",
+  "authKey": "h+2eoDenPXwR5BPYBTBmof5FvbqWIiVkvWIYkigjVEQ=",
+  "wrapKey": "HQs4IVC5n/LMyOyD6Dkw7vsF+HTvOtjfjHQOcMFVt5c=",
+  "wrappedVaultKey": {
+    "nonce": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZn",
+    "ciphertext": "+AWcEYAbUtV0Vat9dXkTQV900Yr4+byly+lVTbxhv6WRZAcskeZSxyZ7CrNhY3BH"
+  },
+  "recoveryCode": "810M-4GT4-8N34-EJ29-995M-RKAE-9W",
+  "recoveryAuthKey": "PCCFIlXQKT3OhrERipIAt7kF5zACTZSw1CI76UP45jg=",
+  "recoveryWrapKey": "COJzn9ZH87IuXPgIjfwKQZd4TL8OprbHd4IRzk3YOOw=",
+  "recoveryWrappedVaultKey": {
+    "nonce": "aGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/",
+    "ciphertext": "O8hcqmc4/D4YeZrGKMaP2AY2uqxDkGEasPcdfvOWJWS+mT4fD6luuOb8t7+905nW"
+  },
+  "unicode": {
+    "passwordNfd": "şifre-Çağrı-é",
+    "passwordNfdUtf8Hex": "73cca7696672652d43cca76167cc8672c4b12d65cc81",
+    "master": "y96yJH6no/hFPsaUkV1LlOL5qOQ18AoSeluwqJOX2dE="
+  },
+  "item": {
+    "id": "11111111-1111-4111-8111-111111111111",
+    "plaintext": "{\"id\":\"11111111-1111-4111-8111-111111111111\",\"type\":\"login\",\"name\":\"GitHub\"}",
+    "aad": "keyra-rec-v1|item|11111111-1111-4111-8111-111111111111",
+    "blob": {
+      "nonce": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZn",
+      "ciphertext": "M0lgmPbXz33y/Fy2d0vtbzPhX4tTa4w0W/tzeVqNMDEZYxq003AUoQeTbU1vz/LjXG3MPPflh+tWHIJ/XajBQlrrNIs6gyFqmXElqmdmhjyFHdixb8jMDZJMmh8="
+    }
+  },
+  "attachment": {
+    "id": "33333333-3333-4333-8333-333333333333",
+    "fileKey": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+    "nonce": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3",
+    "plaintext": "S2V5cmEgYXR0YWNobWVudCB2ZWN0b3IKAAECAwQFBgcICQoLDA0ODw==",
+    "aad": "keyra-att-v1|33333333-3333-4333-8333-333333333333",
+    "blob": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3tfvIULuNNJLfZd1xhMozqs/INd+8XI05lMMOvLS4wyLhhbPtmGpEDhar5SxER7pjH+/7tRG3DRc="
+  }
+}
