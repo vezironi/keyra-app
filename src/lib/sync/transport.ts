@@ -14,6 +14,7 @@ export function createTransport(): Transport {
     uploadAttachment: (id) => api.account.attachmentUpload(id),
     // Also deletes the local copy: callers only remove attachments no item references.
     removeAttachment: (id) => api.account.attachmentRemove(id, true),
+    removeLocalAttachment: (id) => api.account.attachmentRemove(id, false),
     listAttachments: () => api.account.attachmentList(),
   };
 }

@@ -229,12 +229,14 @@ export interface FakeTransportOptions {
   failUpload?: Set<string>;
 }
 
-/** A Transport over `server` with identity crypto; `calls` counts every method call. */
-export function fakeTransport(server: FakeServer, opts: FakeTransportOptions = {}): Transport & { calls: Record<string, number> } {
+/** A Transport over `server` with identity crypto; `calls` counts every method call, `localRemoved` lists local-only removals. */
+export function fakeTransport(server: FakeServer, opts: FakeTransportOptions = {}): Transport & { calls: Record<string, number>; localRemoved: string[] } {
   const calls: Record<string, number> = {};
+  const localRemoved: string[] = [];
   const count = (k: string) => (calls[k] = (calls[k] ?? 0) + 1);
   return {
     calls,
+    localRemoved,
     async pull(since, resume) {
       count("pull");
       return structuredClone(server.pull(since, resume));
@@ -267,6 +269,10 @@ export function fakeTransport(server: FakeServer, opts: FakeTransportOptions = {
     async removeAttachment(id) {
       count("removeAttachment");
       server.removeAttachment(id);
+    },
+    async removeLocalAttachment(id) {
+      count("removeLocalAttachment");
+      localRemoved.push(id);
     },
     async listAttachments() {
       count("listAttachments");

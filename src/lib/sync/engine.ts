@@ -12,6 +12,11 @@
  * Crash safety: `synced` only records what the server accepted. If the caller loses the
  * returned state after a push, the next run pulls those records, sees equal content, and
  * converges without pushing or duplicating anything.
+ *
+ * Callers apply a result only through `rebase(result, snapshot, current)`: `snapshot` is the
+ * vault passed to `sync`, `current` the vault now (the user may have edited it while the run
+ * was in flight, and a joined single-flight call returns a result built from another
+ * caller's snapshot).
  */
 import type { RemoteAttachment } from "../api";
 import type { VaultData } from "../types";
@@ -27,6 +32,12 @@ export interface CacheState {
   synced: Record<string, SyncedEntry>;
   /** Attachment ids added on this device and not uploaded yet. */
   pendingUploads: string[];
+  /**
+   * Keys (`kind:id`) of server records the last run could not open or parse. The cursor is
+   * held below them so every run retries them; orphan reconcile is skipped while non-empty
+   * (their attachments are unknown). Missing in older caches = none.
+   */
+  undecryptable?: string[];
 }
 
 export interface WireRecord {
@@ -76,7 +87,10 @@ export interface Transport {
   /** One slot per input (at most 1000): the plain JSON, or an Error (`decrypt_failed`). */
   open(recs: WireRecord[]): Promise<(string | Error)[]>;
   uploadAttachment(id: string): Promise<void>;
+  /** Deletes the server copy and the local one. */
   removeAttachment(id: string): Promise<void>;
+  /** Deletes only this device's copy (an attachment a pulled change no longer references). */
+  removeLocalAttachment(id: string): Promise<void>;
   listAttachments(): Promise<RemoteAttachment[]>;
 }
 
@@ -137,12 +151,19 @@ function dirty(key: string, local: PlainRecord | undefined, synced: Record<strin
   return e ? lp !== e.plain : lp !== null;
 }
 
-/** True when any record differs from what the server last confirmed, or an upload is pending (sign-out guard). */
+/**
+ * True when any record differs from what the server last confirmed, or an upload is pending
+ * (sign-out guard). Fails closed: a vault that cannot be split counts as unsynced.
+ */
 export function hasUnsynced(state: CacheState, data: VaultData): boolean {
   if (state.pendingUploads.length > 0) return true;
-  const cur = localRecords(state.synced, data);
-  for (const k of new Set([...cur.keys(), ...Object.keys(state.synced)])) if (dirty(k, cur.get(k), state.synced)) return true;
-  return false;
+  try {
+    const cur = localRecords(state.synced, data);
+    for (const k of new Set([...cur.keys(), ...Object.keys(state.synced)])) if (dirty(k, cur.get(k), state.synced)) return true;
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 /** Attachment ids referenced by an item record's plain JSON. */
@@ -185,15 +206,29 @@ async function inChunks<T, R>(xs: T[], f: (chunk: T[]) => Promise<R[]>): Promise
   return out;
 }
 
-let running: Promise<SyncResult> | null = null;
+const running = new WeakMap<Transport, Promise<SyncResult>>();
 
-/** Runs one sync. A call while another runs joins it (same promise, its arguments are ignored). */
+/**
+ * Runs one sync. A call while another runs on the same Transport joins it: it gets the same
+ * promise, and its own arguments are ignored (hence `rebase`).
+ *
+ * Error contract: the promise only rejects on a programming error (e.g. a vault that
+ * `split` refuses). Transport failures (network, auth, `record_quota_exceeded`, ...) stop
+ * the run and set `report.error` to the error code; the returned state still holds every
+ * change the server accepted and every pull applied, so the caller must persist it (via
+ * `rebase`) exactly as after a success, show the error, and retry later with backoff.
+ * `report.incomplete` is true whenever the run did not end with pull and push both empty:
+ * after an error, or after `MAX_ROUNDS` rounds that kept conflicting; local changes then stay
+ * dirty and the next sync continues. `report.skipped` lists records left out of this run
+ * (they stay unsynced, so `hasUnsynced` stays true for them).
+ */
 export function sync(state: CacheState, local: VaultData, t: Transport, opts: SyncOptions = {}): Promise<SyncResult> {
-  if (running) return running;
+  const active = running.get(t);
+  if (active) return active;
   const p = run(state, local, t, opts).finally(() => {
-    if (running === p) running = null;
+    if (running.get(t) === p) running.delete(t);
   });
-  running = p;
+  running.set(t, p);
   return p;
 }
 
@@ -201,12 +236,19 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
   const synced: Record<string, SyncedEntry> = { ...state.synced };
   const cur = localRecords(synced, local);
   const pending = new Set(state.pendingUploads);
-  let cursor = state.cursor;
+  /** Everything up to `head` has been pulled (and applied, except the `failed` records). */
+  let head = state.cursor;
+  /** The cursor to store: held below records that did not open (0 after a full resync). */
+  let pin: number | null = null;
+  /** Keys of records that did not open or parse during this run. */
+  const failed = new Set<string>();
+  let pulledOnce = false;
+  /** Attachment ids a pulled change dropped from a local item: local copies to delete. */
+  const dropped = new Set<string>();
   const report: SyncReport = { pulled: 0, pushed: 0, conflicts: 0, skipped: [], incomplete: false };
   const skipped = new Set<string>();
   /** Keys not pushed during this run (undecryptable server copy, too large, attachment upload failed). */
   const blocked = new Set<string>();
-  let undecryptable = false;
   const skip = (key: string, reason: string, id: string) => {
     blocked.add(key);
     skipped.add(`${reason}:${id}`);
@@ -222,6 +264,32 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     else cur.set(key, { kind, id, plain });
   };
 
+  const noteDropped = (kind: RecordKind, before: string | null, after: string | null) => {
+    if (kind !== "item") return;
+    const keep = new Set(attachmentIds(after));
+    for (const a of attachmentIds(before)) if (!keep.has(a)) dropped.add(a);
+  };
+  /** Ids referenced by any local item (live or trash), plus pending uploads. */
+  const referencedIds = () => {
+    const refs = new Set(pending);
+    for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) refs.add(a);
+    return refs;
+  };
+  /** Deletes local copies of attachments that pulled changes dropped and nothing references. */
+  const removeDropped = async () => {
+    if (dropped.size === 0) return;
+    const refs = referencedIds();
+    for (const id of dropped) {
+      if (refs.has(id)) continue;
+      try {
+        await t.removeLocalAttachment(id);
+      } catch {
+        /* a stray local file only */
+      }
+    }
+    dropped.clear();
+  };
+
   /**
    * Applies the server's copy of a record (pulled, or returned as a push conflict). Returns
    * "conflict" when a local edit met a different server version, "pulled" when this device's
@@ -235,6 +303,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
       const seen = !!e && e.revision === revision && e.plain === sp;
       setSynced(key, revision, sp);
       setLocal(key, kind, id, sp);
+      noteDropped(kind, lp, sp);
       return seen ? "none" : "pulled";
     }
     // Dirty, but the server still has the revision this edit is based on: the edit stands.
@@ -242,6 +311,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     const res = resolve(kind, lp === null ? { deleted: true } : { deleted: false, plain: lp }, server);
     setSynced(key, revision, sp);
     setLocal(key, kind, id, res.plain ?? null);
+    noteDropped(kind, lp, res.plain ?? null);
     // First contact (no synced entry, e.g. a joining device) is a merge, not a conflict.
     return e && lp !== sp ? "conflict" : "pulled";
   };
@@ -250,23 +320,30 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     else if (r === "pulled") report.pulled++;
   };
 
-  /** Opens live wire records; undecryptable ones are reported and left out. */
-  const openAll = async (recs: WireRecord[]): Promise<Map<WireRecord, Side>> => {
+  /**
+   * Opens live wire records; undecryptable ones are reported, left out, and pin the cursor
+   * (below their seq, or to 0 when they came from a full resync) so the next run retries them.
+   */
+  const openAll = async (recs: WireRecord[], fullResync: boolean): Promise<Map<WireRecord, Side>> => {
+    const fail = (r: WireRecord, reason: string) => {
+      failed.add(keyOf(r.type, r.id));
+      skip(keyOf(r.type, r.id), reason, r.id);
+      const at = fullResync ? 0 : Math.max(0, r.seq - 1);
+      pin = pin === null ? at : Math.min(pin, at);
+    };
     const sides = new Map<WireRecord, Side>();
     const live = recs.filter((r) => !r.deleted);
     const opened = await inChunks(live, (c) => t.open(c));
     live.forEach((r, i) => {
       const o = opened[i];
       if (typeof o !== "string") {
-        undecryptable = true;
-        skip(keyOf(r.type, r.id), "decrypt_failed", r.id);
+        fail(r, "decrypt_failed");
         return;
       }
       // Canonical, so it compares equal to this device's own `split` output.
       const plain = canonicalObject(o);
       if (plain === null) {
-        undecryptable = true;
-        skip(keyOf(r.type, r.id), "invalid_record", r.id);
+        fail(r, "invalid_record");
         return;
       }
       sides.set(r, { deleted: false, plain });
@@ -276,7 +353,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
   };
 
   const pull = async (): Promise<void> => {
-    let since = cursor;
+    let since = head;
     let full = false;
     const got = new Map<string, WireRecord>();
     for (;;) {
@@ -290,7 +367,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
       since = page.seq;
       if (!page.hasMore) break;
     }
-    const sides = await openAll([...got.values()]);
+    const sides = await openAll([...got.values()], full);
     for (const [key, r] of got) {
       const side = sides.get(r);
       if (side) count(applyServer(key, r.type, r.id, r.revision, side));
@@ -302,11 +379,14 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
         if (got.has(key) || blocked.has(key)) continue;
         const local = cur.get(key);
         if (local && dirty(key, local, synced)) continue;
+        noteDropped(splitKey(key)[0] as RecordKind, cur.get(key)?.plain ?? null, null);
         delete synced[key];
         cur.delete(key);
       }
     }
-    cursor = since;
+    head = since;
+    pulledOnce = true;
+    await removeDropped();
   };
 
   /** Pushes every dirty key; returns whether another round is needed. */
@@ -321,23 +401,31 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
       outs.push({ key, kind, id, plain: local?.plain ?? null, base: synced[key]?.revision ?? 0 });
     }
 
-    // Attachments: upload every pending one still referenced; items using a failed one wait.
+    // Attachments: upload (or confirm: the upload treats `attachment_exists` as done) every
+    // pending one a local item references, dirty or not; items using a failed one wait.
+    // Pending ids no item references any more are dropped, local copy included.
     const referenced = new Set<string>();
     for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) referenced.add(a);
-    for (const id of [...pending]) if (!referenced.has(id)) pending.delete(id);
-    const failed = new Set<string>();
-    const needed = new Set<string>();
-    for (const o of outs) if (o.kind === "item") for (const a of attachmentIds(o.plain)) if (pending.has(a)) needed.add(a);
-    for (const id of needed) {
+    const uploadFailed = new Set<string>();
+    for (const id of [...pending]) {
+      if (!referenced.has(id)) {
+        pending.delete(id);
+        try {
+          await t.removeLocalAttachment(id);
+        } catch {
+          /* a stray local file only */
+        }
+        continue;
+      }
       try {
         await t.uploadAttachment(id);
         pending.delete(id);
       } catch {
-        failed.add(id);
+        uploadFailed.add(id);
       }
     }
     const ready = outs.filter((o) => {
-      if (o.kind === "item" && attachmentIds(o.plain).some((a) => failed.has(a))) {
+      if (o.kind === "item" && attachmentIds(o.plain).some((a) => uploadFailed.has(a))) {
         skip(o.key, "attachment_failed", o.id);
         return false;
       }
@@ -399,7 +487,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
         }
       }
       // Every seq between the cursor and the new one is ours: no need to pull them back.
-      if (res.accepted.length > 0 && res.seq === cursor + res.accepted.length) cursor = res.seq;
+      if (res.accepted.length > 0 && res.seq === head + res.accepted.length) head = res.seq;
       else if (res.accepted.length > 0) again = true;
 
       const conflicts = res.conflicts.filter((r) => {
@@ -413,18 +501,18 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
       });
       if (conflicts.length > 0) {
         again = true;
-        const sides = await openAll(conflicts);
+        const sides = await openAll(conflicts, false);
         for (const r of conflicts) {
           const side = sides.get(r);
           const o = byId.get(r.id)!;
           if (side) count(applyServer(o.key, o.kind, o.id, r.revision, side));
         }
+        await removeDropped();
       }
     }
 
     // Attachments dropped by accepted item changes; failures are left to orphan reconcile.
-    const still = new Set(pending);
-    for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) still.add(a);
+    const still = referencedIds();
     for (const id of removed) {
       if (still.has(id)) continue;
       try {
@@ -449,12 +537,13 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     report.error = errorCode(e);
   }
   report.incomplete = !clean;
+  // A completed pull re-fetched every record of the previous marker (the cursor was held below them).
+  const undecryptable = pulledOnce ? [...failed] : [...new Set([...(state.undecryptable ?? []), ...failed])];
 
-  // Orphan reconcile (API.md): only after a complete, clean run in which every record opened.
-  if (clean && !undecryptable) {
+  // Orphan reconcile (API.md): only after a complete, clean run, with every record opened.
+  if (clean && undecryptable.length === 0) {
     try {
-      const refs = new Set(pending);
-      for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) refs.add(a);
+      const refs = referencedIds();
       const now = (opts.now ?? Date.now)();
       for (const a of await t.listAttachments()) {
         const created = Date.parse(a.createdAt);
@@ -472,7 +561,59 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
 
   report.skipped = [...skipped];
   const data = join(cur.values(), local);
-  return { state: { v: 1, data, cursor, synced, pendingUploads: [...pending] }, data, report };
+  const cursor = pin === null ? head : Math.min(pin, head);
+  return { state: { v: 1, data, cursor, synced, pendingUploads: [...pending], undecryptable }, data, report };
+}
+
+/** Plain for comparing two versions of a key: prefs without `updatedAt` (split stamps it). */
+function content(key: string, plain: string | null): string | null {
+  if (plain === null || key !== PREFS_KEY) return plain;
+  const { updatedAt: _ignored, ...rest } = JSON.parse(plain) as Record<string, unknown>;
+  return canonicalJson(rest);
+}
+
+/**
+ * Applies a sync result to the vault as it is now. Per key:
+ * - not edited while the run was in flight (`current` = `snapshot`): the result's version;
+ * - edited, and the run left the key as it was in `snapshot`: the current version (it is
+ *   dirty against `synced`, so the next sync pushes it on the right base revision);
+ * - edited, and the run changed it too (a pulled or merged version): `resolve(current,
+ *   result)`; it stays dirty when it differs from `synced` and is pushed next time.
+ * Deletions on either side are versions like any other (absent = tombstone). Attachments the
+ * current vault references but the snapshot did not were added during the run: they join
+ * `pendingUploads`.
+ */
+export function rebase(result: SyncResult, snapshot: VaultData, current: VaultData): { state: CacheState; data: VaultData } {
+  const synced = result.state.synced;
+  const snap = localRecords(synced, snapshot);
+  const now = localRecords(synced, current);
+  const res = localRecords(synced, result.data);
+  const out = new Map<string, PlainRecord>();
+  for (const key of new Set([...res.keys(), ...now.keys(), ...snap.keys()])) {
+    const a = snap.get(key);
+    const b = now.get(key);
+    const r = res.get(key);
+    const ap = a?.plain ?? null;
+    const bp = b?.plain ?? null;
+    const rp = r?.plain ?? null;
+    let pick: PlainRecord | undefined;
+    if (content(key, ap) === content(key, bp)) pick = r;
+    else if (content(key, ap) === content(key, rp)) pick = b;
+    else {
+      const kind = (b ?? r ?? a)!.kind;
+      const id = (b ?? r ?? a)!.id;
+      const side = (p: string | null): Side => (p === null ? { deleted: true } : { deleted: false, plain: p });
+      const plain = resolve(kind, side(bp), side(rp)).plain ?? null;
+      pick = plain === null ? undefined : { kind, id, plain };
+    }
+    if (pick) out.set(key, pick);
+  }
+  const data = join(out.values(), current);
+  const pending = new Set(result.state.pendingUploads);
+  const before = new Set<string>();
+  for (const x of snap.values()) if (x.kind === "item") for (const id of attachmentIds(x.plain)) before.add(id);
+  for (const x of now.values()) if (x.kind === "item") for (const id of attachmentIds(x.plain)) if (!before.has(id)) pending.add(id);
+  return { state: { ...result.state, data, pendingUploads: [...pending] }, data };
 }
 
 function splitKey(key: string): [string, string] {

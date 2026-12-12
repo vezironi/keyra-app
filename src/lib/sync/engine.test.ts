@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { demoVault } from "../demo";
 import { emptyVault, migrate, newItem } from "../defaults";
 import type { Attachment, LoginItem, NoteItem, VaultData, VaultItem } from "../types";
-import { hasUnsynced, sync, type CacheState, type Transport } from "./engine";
+import { hasUnsynced, rebase, sync, type CacheState, type Transport } from "./engine";
 import { FakeServer, fakeTransport, type FakeTransportOptions } from "./fakeServer";
 import { normalizeIds, PREFS_ID, split } from "./records";
 
@@ -23,7 +23,7 @@ const attachment = (): Attachment => ({ id: crypto.randomUUID(), name: "a.txt", 
 /** One simulated device: its cache state, its in-memory vault and a transport to the shared server. */
 class Device {
   state: CacheState;
-  t: Transport & { calls: Record<string, number> };
+  t: Transport & { calls: Record<string, number>; localRemoved: string[] };
   now = Date.UTC(2026, 11, 12);
   constructor(
     public server: FakeServer,
@@ -508,12 +508,214 @@ describe("sync: attachments", () => {
     a.state = { ...a.state, pendingUploads: [att.id] };
     await a.sync();
     server.attachments.get(att.id)!.createdAt = new Date(a.now - 2 * DAY).toISOString();
-    const b = new Device(server, emptyVault(), { failOpen: new Set([x.id]) });
+    const failOpen = new Set([x.id]);
+    const b = new Device(server, emptyVault(), { failOpen });
     b.now = a.now;
     const r = await b.sync();
     expect(r.skipped).toEqual([`decrypt_failed:${x.id}`]);
+    expect(r.incomplete).toBe(false);
     expect(b.t.calls.listAttachments).toBeUndefined();
     expect(server.attachments.has(att.id)).toBe(true);
+    // The failure came from a full resync: the cursor stays at 0, the marker is persisted.
+    expect(b.state.cursor).toBe(0);
+    expect(b.state.undecryptable).toEqual([`item:${x.id}`]);
+
+    // The next run retries the open and still must not reconcile.
+    const opens = b.t.calls.open;
+    const r2 = await b.sync();
+    expect(b.t.calls.open).toBeGreaterThan(opens);
+    expect(r2.skipped).toEqual([`decrypt_failed:${x.id}`]);
+    expect(b.t.calls.listAttachments).toBeUndefined();
+    expect(server.attachments.has(att.id)).toBe(true);
+
+    // Once it opens, the record arrives and reconcile runs (and keeps the referenced file).
+    failOpen.clear();
+    const r3 = await b.sync();
+    expect(r3.skipped).toEqual([]);
+    expect(b.item(x.id)).toBeDefined();
+    expect(b.state.undecryptable).toEqual([]);
+    expect(b.state.cursor).toBe(server.seq);
+    expect(b.t.calls.listAttachments).toBe(1);
+    expect(server.attachments.has(att.id)).toBe(true);
+  });
+
+  it("an incremental pull holds the cursor below a record that fails, still applies later ones, and retries", async () => {
+    const server = new FakeServer();
+    const x = note("x", "v1");
+    const y = note("y", "v1");
+    const a = new Device(server, { ...emptyVault(), items: [x, y] });
+    await a.sync();
+    const failOpen = new Set<string>();
+    const b = new Device(server, emptyVault(), { failOpen });
+    await b.sync();
+
+    a.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, notes: "v2", updatedAt: at(5) })));
+    await a.sync();
+    failOpen.add(x.id);
+    const r = await b.sync();
+    expect(r).toMatchObject({ skipped: [`decrypt_failed:${x.id}`], incomplete: false });
+    expect(b.state.cursor).toBe(server.records.get(x.id)!.seq - 1);
+
+    a.edit((d) => replaceItem(d, y.id, (i) => ({ ...i, notes: "v2", updatedAt: at(6) })));
+    await a.sync();
+    const r2 = await b.sync();
+    expect(r2.skipped).toEqual([`decrypt_failed:${x.id}`]);
+    expect((b.item(y.id) as NoteItem).notes).toBe("v2");
+    expect((b.item(x.id) as NoteItem).notes).toBe("v1");
+    expect(b.state.cursor).toBe(server.records.get(x.id)!.seq - 1);
+
+    failOpen.clear();
+    const r3 = await b.sync();
+    expect(r3.skipped).toEqual([]);
+    expect((b.item(x.id) as NoteItem).notes).toBe("v2");
+    expect(b.state.cursor).toBe(server.seq);
+    expect(hasUnsynced(b.state, b.data)).toBe(false);
+  });
+
+  it("a crash after upload and push leaves no stuck pending upload", async () => {
+    const server = new FakeServer();
+    const att = attachment();
+    const x = { ...note("x"), attachments: [att] };
+    const a = new Device(server, { ...emptyVault(), items: [x] });
+    a.state = { ...a.state, pendingUploads: [att.id] };
+    const old = a.state;
+    const data = a.data;
+    await a.sync(); // uploaded and pushed; the caller never saved the result
+    expect(server.attachments.has(att.id)).toBe(true);
+    a.state = old;
+    a.data = data;
+    const r = await a.sync();
+    expect(r.pushed).toBe(0);
+    expect(a.state.pendingUploads).toEqual([]);
+    expect(hasUnsynced(a.state, a.data)).toBe(false);
+  });
+
+  it("deletes the local copy of attachments dropped by pulled changes and of unreferenced pending ids", async () => {
+    const server = new FakeServer();
+    const att1 = attachment();
+    const att2 = attachment();
+    const x = { ...note("x"), attachments: [att1] };
+    const y = { ...note("y"), attachments: [att2] };
+    const a = new Device(server, { ...emptyVault(), items: [x, y] });
+    a.state = { ...a.state, pendingUploads: [att1.id, att2.id] };
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+
+    a.edit((d) => removeItem(replaceItem(d, x.id, (i) => ({ ...i, attachments: [], updatedAt: at(3) })), y.id));
+    await a.sync();
+    await b.sync();
+    expect(b.t.localRemoved.sort()).toEqual([att1.id, att2.id].sort());
+
+    const stray = crypto.randomUUID();
+    b.state = { ...b.state, pendingUploads: [stray] };
+    await b.sync();
+    expect(b.t.localRemoved).toContain(stray);
+    expect(b.state.pendingUploads).toEqual([]);
+  });
+});
+
+describe("rebase", () => {
+  it("resolves an edit made during the run against the remote change the run brought in", async () => {
+    const server = new FakeServer();
+    const x = login("Mail", "p");
+    const a = new Device(server, { ...emptyVault(), items: [x] });
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+    b.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, password: "pb", updatedAt: at(10) })));
+    await b.sync();
+
+    const snapshot = a.data;
+    const running = sync(a.state, snapshot, a.t);
+    const current = replaceItem(snapshot, x.id, (i) => ({ ...i, password: "pa", updatedAt: at(20) }));
+    const res = await running;
+    expect((res.data.items[0] as LoginItem).password).toBe("pb");
+    const { state, data } = rebase(res, snapshot, current);
+    const i = data.items.find((v) => v.id === x.id) as LoginItem;
+    expect(i.password).toBe("pa");
+    expect(i.passwordHistory).toEqual([{ password: "pb", date: at(10) }]);
+    expect(state.data).toEqual(data);
+    expect(hasUnsynced(state, data)).toBe(true);
+
+    a.state = state;
+    a.data = data;
+    await a.sync();
+    expect(server.records.get(x.id)!.revision).toBe(3);
+    await b.sync();
+    expect((b.item(x.id) as LoginItem).passwordHistory).toEqual([{ password: "pb", date: at(10) }]);
+  });
+
+  it("keeps an edit of a key the run did not touch, and the next sync pushes it", async () => {
+    const server = new FakeServer();
+    const x = note("x", "v1");
+    const y = note("y", "v1");
+    const a = new Device(server, { ...emptyVault(), items: [x, y] });
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+    b.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, notes: "remote", updatedAt: at(5) })));
+    await b.sync();
+
+    const snapshot = a.data;
+    const res = await sync(a.state, snapshot, a.t);
+    const current = replaceItem(snapshot, y.id, (i) => ({ ...i, notes: "local", updatedAt: at(6) }));
+    const { state, data } = rebase(res, snapshot, current);
+    expect((data.items.find((i) => i.id === x.id) as NoteItem).notes).toBe("remote");
+    expect((data.items.find((i) => i.id === y.id) as NoteItem).notes).toBe("local");
+    a.state = state;
+    a.data = data;
+    const r = await a.sync();
+    expect(r.pushed).toBe(1);
+    expect(server.plain(y.id)).toContain('"notes":"local"');
+  });
+
+  it("handles deletions both ways and attachments added during the run", async () => {
+    const server = new FakeServer();
+    const x = note("x");
+    const y = note("y");
+    const a = new Device(server, { ...emptyVault(), items: [x, y] });
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+    b.edit((d) => removeItem(d, x.id));
+    await b.sync();
+
+    const snapshot = a.data;
+    const res = await sync(a.state, snapshot, a.t);
+    expect(res.data.items.map((i) => i.id)).toEqual([y.id]);
+    const att = attachment();
+    // During the run: x edited (vs the remote delete: the edit wins), y deleted, z added with a file.
+    const z = { ...note("z"), attachments: [att] };
+    const current: VaultData = {
+      ...snapshot,
+      items: [...snapshot.items.filter((i) => i.id !== y.id).map((i) => (i.id === x.id ? { ...i, notes: "kept", updatedAt: at(9) } : i)), z],
+    };
+    const { state, data } = rebase(res, snapshot, current);
+    expect(data.items.map((i) => i.id).sort()).toEqual([x.id, z.id].sort());
+    expect(state.pendingUploads).toEqual([att.id]);
+  });
+
+  it("without edits during the run equals the result", async () => {
+    const server = new FakeServer();
+    const a = new Device(server, demo());
+    const snapshot = a.data;
+    const res = await sync(a.state, snapshot, a.t);
+    const { state, data } = rebase(res, snapshot, snapshot);
+    expect(data).toEqual(res.data);
+    expect(state).toEqual(res.state);
+  });
+});
+
+describe("single-flight", () => {
+  it("is per Transport", async () => {
+    const server = new FakeServer();
+    const a = new Device(server, emptyVault());
+    const b = new Device(server, emptyVault());
+    const p1 = sync(a.state, a.data, a.t);
+    const p2 = sync(b.state, b.data, b.t);
+    expect(p2).not.toBe(p1);
+    await Promise.all([p1, p2]);
   });
 });
 
@@ -530,6 +732,8 @@ describe("hasUnsynced", () => {
     expect(hasUnsynced(a.state, { ...a.data, items: [...a.data.items, note("z")] })).toBe(true);
     expect(hasUnsynced(a.state, { ...a.data, categories: ["other"] })).toBe(true);
     expect(hasUnsynced({ ...a.state, pendingUploads: ["p"] }, a.data)).toBe(true);
+    // Fails closed when the vault cannot be split.
+    expect(hasUnsynced(a.state, { ...a.data, items: [{ ...note("bad"), id: "not-a-uuid" }] })).toBe(true);
     // Device-local settings are not unsynced changes.
     expect(hasUnsynced(a.state, { ...a.data, settings: { ...a.data.settings, theme: "dark" } })).toBe(false);
   });
