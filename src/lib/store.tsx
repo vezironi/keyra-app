@@ -79,7 +79,16 @@ interface VaultContextValue {
   toast: (message: string, kind?: Toast["kind"]) => void;
   copy: (text: string, label: string) => void;
   openSearch: () => void;
+  /** Account mode: an attachment stored on this device that the next sync must upload. */
+  addPendingUpload: (id: string) => void;
+  /**
+   * Local mode: writes pending edits, then leaves the vault for the account flow
+   * (`signup` links this vault to a new account, `signin` joins an existing one).
+   */
+  startAccountFlow: (flow: AccountFlow) => Promise<void>;
 }
+
+export type AccountFlow = "signup" | "signin";
 
 const VaultContext = createContext<VaultContextValue | null>(null);
 
@@ -95,6 +104,8 @@ interface ProviderProps {
   account?: CacheState;
   onLock: () => void;
   onDeleted: () => void;
+  /** Local mode: open the account flow with the vault as it is now (already saved). */
+  onAccountFlow?: (flow: AccountFlow, data: VaultData) => void;
   toast: VaultContextValue["toast"];
   openSearch: () => void;
   children: ReactNode;
@@ -122,7 +133,7 @@ function issuesOf(skipped: string[], undecryptable: string[] = []): SyncIssue[] 
   return [...out.values()];
 }
 
-export function VaultProvider({ initial, account, onLock, onDeleted, toast, openSearch, children }: ProviderProps) {
+export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFlow, toast, openSearch, children }: ProviderProps) {
   const [data, setData] = useState(initial);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [savedAt, setSavedAt] = useState(() => Date.now());
@@ -372,6 +383,23 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
     await flush();
   }, [flush]);
 
+  const addPendingUpload = useCallback((id: string) => {
+    const st = cacheState.current;
+    // A run in flight picks it up through `rebase` (the item gained it after the snapshot).
+    if (st && !st.pendingUploads.includes(id)) cacheState.current = { ...st, pendingUploads: [...st.pendingUploads, id] };
+  }, []);
+
+  const startAccountFlow = useCallback(
+    async (flow: AccountFlow) => {
+      if (account || !onAccountFlow) return;
+      window.clearTimeout(timer.current);
+      await flush();
+      window.clearTimeout(clipTimer.current);
+      onAccountFlow(flow, dataRef.current);
+    },
+    [account, flush, onAccountFlow],
+  );
+
   const navigate = useCallback((page: Page, focusId?: string, filter?: VaultFilter) => {
     const next: Nav = { page, focusId, filter: page === "vault" ? (filter ?? { kind: "all" }) : undefined };
     setHistory(({ stack, index }) => {
@@ -428,7 +456,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
 
   return (
     <VaultContext.Provider
-      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch }}
+      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow }}
     >
       {children}
     </VaultContext.Provider>

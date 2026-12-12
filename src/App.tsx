@@ -12,7 +12,7 @@ import { emptyVault, migrate } from "./lib/defaults";
 import type { CacheState } from "./lib/sync/engine";
 import { freshCache, parseCache, serializeCache } from "./lib/sync/cache";
 import { applyUpdate, findUpdate, promptUpdate, updatesSupported } from "./lib/updater";
-import { VaultProvider, needsRelogin, useVault, type Toast } from "./lib/store";
+import { VaultProvider, needsRelogin, useVault, type AccountFlow, type Toast } from "./lib/store";
 import { DEMO_PASSWORD, isDemo } from "./lib/demo";
 import { daysUntilNext, isBilling, reconcile } from "./lib/subscriptions";
 import { formatMoney, relativeDays, setDateFormat } from "./lib/format";
@@ -27,7 +27,10 @@ import { TestBanner } from "./components/TestBanner";
 import { ReloginDialog } from "./components/ReloginDialog";
 import { Button } from "./components/kit";
 import { cardMonthsLeft } from "./components/visuals";
-import { LockScreen } from "./pages/LockScreen";
+import { LockScreen, type LockAction } from "./pages/LockScreen";
+import { SignUpFlow } from "./pages/account/SignUpFlow";
+import { SignInFlow } from "./pages/account/SignInFlow";
+import { RecoveryFlow } from "./pages/account/RecoveryFlow";
 import { Dashboard } from "./pages/Dashboard";
 import { VaultPage } from "./pages/vault/VaultPage";
 import { SubscriptionsPage } from "./pages/subscriptions/SubscriptionsPage";
@@ -43,10 +46,25 @@ type VaultKind = "local" | "account";
 type Phase =
   | { kind: "loading" }
   | { kind: "setup" }
-  | { kind: "locked"; mode: VaultKind }
+  | { kind: "locked"; mode: VaultKind; notice?: string }
   | { kind: "unlocked"; data: VaultData; session: number; account?: CacheState; downloading?: boolean }
+  /** Sign-up, sign-in or recovery; `local` is the unlocked local vault when started from Settings. */
+  | ({ kind: "onboarding" } & FlowContext)
   /** Account mode: the cache opened but is not a cache the engine can use. */
   | { kind: "cacheError" };
+
+type FlowKind = AccountFlow | "recover";
+
+interface FlowContext {
+  flow: FlowKind;
+  local?: VaultData;
+  email?: string;
+  server?: string;
+  message?: string;
+  /** From `vault_status` when the flow opened. */
+  localExists: boolean;
+  accountExists: boolean;
+}
 
 /**
  * Appearance preferences live in the encrypted vault, but the lock screen is shown
@@ -196,7 +214,8 @@ export default function App() {
       } catch {
         return setPhase({ kind: "cacheError" });
       }
-      return setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+      // Signed in but nothing pulled yet: cover the empty vault until the first sync settles.
+      return setPhase({ kind: "unlocked", data: account.data, account, session: Date.now(), downloading: json === "" });
     }
     const data = migrate(JSON.parse(json));
     setPhase({ kind: "unlocked", data, session: Date.now() });
@@ -206,6 +225,46 @@ export default function App() {
     clearGeneratorHistory();
     setSearchOpen(false);
     setPhase({ kind: "locked", mode: mode.current });
+  }, []);
+
+  /** Whether Windows Hello was on when the current chain of account flows began. */
+  const helloBefore = useRef(false);
+
+  /** Opens an account flow; `next` continues a chain (sign-up -> sign-in, sign-in -> recovery). */
+  const startFlow = async (flow: FlowKind, ctx: Omit<FlowContext, "flow" | "localExists" | "accountExists"> = {}, next = false) => {
+    if (!next) helloBefore.current = await api.helloStatus().then((h) => h.enabled, () => false);
+    const s = await api.status().catch(() => null);
+    setSearchOpen(false);
+    setPhase({ kind: "onboarding", flow, ...ctx, localExists: !!s?.exists, accountExists: s?.mode === "account" });
+  };
+
+  const onLockAction = (a: LockAction) => void startFlow(a.flow, a.flow === "recover" ? { email: a.email, server: a.server || undefined } : {});
+
+  /** Back out of a flow before anything changed: the vault it started from. */
+  const onFlowCancel = async (local?: VaultData) => {
+    if (local) {
+      mode.current = "local";
+      return setPhase({ kind: "unlocked", data: local, session: Date.now() });
+    }
+    const s = await api.status().catch(() => null);
+    mode.current = s?.mode === "account" ? "account" : "local";
+    setPhase(s && (s.mode === "account" || s.exists) ? { kind: "locked", mode: mode.current } : { kind: "setup" });
+  };
+
+  /** Signed in (and pulled, or linked): into the vault in account mode. */
+  const onFlowDone = useCallback(
+    (account: CacheState, note?: string) => {
+      mode.current = "account";
+      setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+      if (note) toast(note);
+    },
+    [toast],
+  );
+
+  /** A link or join was rolled back (`account_forget`): the local vault, locked, Hello off. */
+  const onRolledBack = useCallback(() => {
+    mode.current = "local";
+    setPhase({ kind: "locked", mode: "local", notice: helloBefore.current ? t("lock.helloOff") : undefined });
   }, []);
 
   /** Cache error: start over from the server (the unreadable cache is replaced). */
@@ -231,11 +290,70 @@ export default function App() {
         </div>
       )}
       {(phase.kind === "setup" || phase.kind === "locked") && (
-        <LockScreen key={lang} mode={phase.kind === "setup" ? "setup" : "unlock"} account={phase.kind === "locked" && phase.mode === "account"} onUnlocked={onUnlocked} testAccount={prefs.testAccount} />
+        <LockScreen
+          key={lang}
+          mode={phase.kind === "setup" ? "setup" : "unlock"}
+          account={phase.kind === "locked" && phase.mode === "account"}
+          onUnlocked={onUnlocked}
+          testAccount={prefs.testAccount}
+          onAccount={isDemo ? undefined : onLockAction}
+          notice={phase.kind === "locked" ? phase.notice : undefined}
+        />
+      )}
+      {phase.kind === "onboarding" && phase.flow === "signup" && (
+        <SignUpFlow
+          key={`${lang}-signup`}
+          local={phase.local}
+          onCancel={() => void onFlowCancel(phase.local)}
+          onDone={onFlowDone}
+          onRolledBack={onRolledBack}
+          onSignIn={(message, email, server) => void startFlow("signin", { local: phase.local, message, email, server }, true)}
+        />
+      )}
+      {phase.kind === "onboarding" && phase.flow === "signin" && (
+        <SignInFlow
+          key={`${lang}-signin-${phase.message ?? ""}`}
+          local={phase.local}
+          localExists={phase.localExists}
+          initialEmail={phase.email}
+          initialServer={phase.server}
+          message={phase.message}
+          onCancel={() => void onFlowCancel(phase.local)}
+          onRecover={(email, server) => void startFlow("recover", { local: phase.local, email, server }, true)}
+          onDone={onFlowDone}
+          onRolledBack={onRolledBack}
+        />
+      )}
+      {phase.kind === "onboarding" && phase.flow === "recover" && (
+        <RecoveryFlow
+          key={`${lang}-recover`}
+          local={phase.local}
+          initialEmail={phase.email}
+          initialServer={phase.server}
+          accountExists={phase.accountExists}
+          localExists={phase.localExists}
+          onCancel={() => void onFlowCancel(phase.local)}
+          onDone={onFlowDone}
+          onRolledBack={onRolledBack}
+          onSignIn={(message, email, server) => void startFlow("signin", { local: phase.local, message, email, server }, true)}
+          onUnlocked={(json) => {
+            mode.current = "account";
+            onUnlocked(json);
+          }}
+        />
       )}
       {phase.kind === "cacheError" && <CacheError onRedownload={redownload} onSignOut={signOut} />}
       {phase.kind === "unlocked" && (
-        <VaultProvider key={phase.session} initial={phase.data} account={phase.account} onLock={onLock} onDeleted={onDeleted} toast={toast} openSearch={() => setSearchOpen(true)}>
+        <VaultProvider
+          key={phase.session}
+          initial={phase.data}
+          account={phase.account}
+          onLock={onLock}
+          onDeleted={onDeleted}
+          onAccountFlow={(flow, data) => void startFlow(flow, { local: data })}
+          toast={toast}
+          openSearch={() => setSearchOpen(true)}
+        >
           {/* Keyed by language so a language switch re-renders every page. */}
           <Shell key={lang} searchOpen={searchOpen} setSearchOpen={setSearchOpen} onPrefsChange={onPrefsChange} downloading={!!phase.downloading} />
         </VaultProvider>

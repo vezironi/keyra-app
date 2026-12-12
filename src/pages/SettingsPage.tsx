@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
-import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserX, X, type LucideIcon } from "lucide-react";
+import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserPlus, UserRound, UserX, X, LogIn, type LucideIcon } from "lucide-react";
 import type { AppFont, Settings } from "@/lib/types";
 import { needsRelogin, useVault } from "@/lib/store";
 import { api, errorMessage, isTauri, BROWSER_PORT, CHROME_STORE_URL, type BrowserClient } from "@/lib/api";
@@ -10,6 +10,7 @@ import { mergeImport, parseExport, type ImportSource, type ParsedImport } from "
 import { attachmentIds, writeAutoBackup } from "@/lib/backup";
 import { findUpdate, promptUpdate } from "@/lib/updater";
 import { getVersion } from "@tauri-apps/api/app";
+import { isDemo } from "@/lib/demo";
 import { fetchRates } from "@/lib/rates";
 import { openExternal } from "@/pages/vault/ItemDetail";
 import { reconcile } from "@/lib/subscriptions";
@@ -18,9 +19,10 @@ import { LANGUAGES, detectLanguage, t, type TKey } from "@/i18n";
 import { Switch } from "@/components/ui/switch";
 import { Button, ConfirmModal, Field, IconButton, Input, Modal, SecretInput, Segmented, Select } from "@/components/kit";
 
-type SectionId = "general" | "appearance" | "notifications" | "security" | "desktop" | "browser" | "subscriptions" | "backup";
+type SectionId = "account" | "general" | "appearance" | "notifications" | "security" | "desktop" | "browser" | "subscriptions" | "backup";
 
 const SECTIONS: { id: SectionId; icon: LucideIcon }[] = [
+  { id: "account", icon: UserRound },
   { id: "general", icon: SlidersHorizontal },
   { id: "appearance", icon: Palette },
   { id: "notifications", icon: Bell },
@@ -106,6 +108,7 @@ export function SettingsPage() {
             </div>
 
             <div className="flex-1">
+              {section === "account" && <AccountSection />}
               {section === "general" && <GeneralSection draft={draft} set={set} />}
               {section === "appearance" && <AppearanceSection draft={draft} set={set} />}
               {section === "notifications" && <NotificationsSection draft={draft} set={set} />}
@@ -136,6 +139,43 @@ export function SettingsPage() {
 }
 
 type SectionProps = { draft: Draft; set: (p: Partial<Settings>) => void };
+
+/** Local mode: link this vault to an account. Account mode: who is signed in. */
+function AccountSection() {
+  const { mode, startAccountFlow, toast } = useVault();
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (mode === "account") api.account.status().then((s) => setEmail(s.email ?? "")).catch(() => {});
+  }, [mode]);
+  const start = async (flow: "signup" | "signin") => {
+    setBusy(true);
+    try {
+      await startAccountFlow(flow);
+    } catch (e) {
+      toast(errorMessage(e), "error");
+      setBusy(false);
+    }
+  };
+  if (mode === "account")
+    return (
+      <Row label={t("settings.account.signedIn")}>
+        <span className="text-sm font-medium text-fg">{email}</span>
+      </Row>
+    );
+  return (
+    <Row label={t("settings.account.link")} description={t("settings.account.linkDesc")}>
+      <div className="flex flex-wrap gap-2">
+        <Button variant="primary" icon={UserPlus} onClick={() => start("signup")} disabled={busy || isDemo}>
+          {t("settings.account.linkNew")}
+        </Button>
+        <Button icon={LogIn} onClick={() => start("signin")} disabled={busy || isDemo}>
+          {t("settings.account.linkExisting")}
+        </Button>
+      </div>
+    </Row>
+  );
+}
 
 function GeneralSection({ draft: { settings: s }, set }: SectionProps) {
   const sample = todayKey();

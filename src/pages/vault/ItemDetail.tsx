@@ -132,7 +132,7 @@ function SshSection({ item }: { item: SshKeyItem }) {
 }
 
 function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boolean }) {
-  const { update, toast } = useVault();
+  const { update, toast, mode, addPendingUpload } = useVault();
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<Attachment | null>(null);
   const setAttachments = (fn: (list: Attachment[]) => Attachment[]) =>
@@ -143,6 +143,14 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
       const path = await openDialog({ multiple: false });
       if (typeof path !== "string") return;
       setBusy(true);
+      if (mode === "account") {
+        // Stored encrypted on this device; the next sync uploads it, then pushes the item.
+        const { id, name, size, fileKey } = await api.account.attachmentAdd(path);
+        addPendingUpload(id);
+        setAttachments((list) => [...list, { id, name, size, fileKey, addedAt: nowIso() }]);
+        toast(t("item.attachmentAdded", { name }), "success");
+        return;
+      }
       const meta = await api.attachmentAdd(path);
       setAttachments((list) => [...list, { ...meta, addedAt: nowIso() }]);
       toast(t("item.attachmentAdded", { name: meta.name }), "success");
@@ -157,7 +165,10 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
     try {
       const path = await saveDialog({ defaultPath: a.name });
       if (!path) return;
-      await api.attachmentSave(a.id, path);
+      if (mode === "account") {
+        if (!a.fileKey) throw "attachment_missing";
+        await api.account.attachmentSave(a.id, a.fileKey, path);
+      } else await api.attachmentSave(a.id, path);
       toast(t("item.attachmentSaved"), "success");
     } catch (e) {
       toast(errorMessage(e), "error");
@@ -166,7 +177,8 @@ function AttachmentsSection({ item, readOnly }: { item: VaultItem; readOnly: boo
 
   const remove = (a: Attachment) => {
     setAttachments((list) => list.filter((x) => x.id !== a.id));
-    api.attachmentDelete(a.id).catch(() => {});
+    // Account mode: the engine deletes the server and local copies once the item change is pushed.
+    if (mode !== "account") api.attachmentDelete(a.id).catch(() => {});
   };
 
   if (!isTauri || (readOnly && !item.attachments.length)) return null;

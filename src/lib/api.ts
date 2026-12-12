@@ -408,6 +408,35 @@ export const api = {
     mock.password = "";
   },
 
+  /**
+   * After the local vault moved into an account and a sync reached the server with nothing
+   * skipped: deletes `vault.keyra` and only the legacy attachment files of `legacyIds`
+   * (32-hex). Needs an open account session; no password.
+   */
+  vaultRetire: async (legacyIds: string[]): Promise<void> => {
+    if (isTauri) return invoke("vault_retire", { legacyIds });
+    if (!mockAccount.unlocked) throw "vault_locked";
+    localStorage.removeItem(mock.key);
+  },
+
+  /** Joining without importing: renames `vault.keyra` to `vault-left-<stamp>.keyra` (kept, never deleted). Returns the path. */
+  vaultKeepAside: async (): Promise<string> => {
+    if (isTauri) return invoke("vault_keep_aside");
+    if (!mockAccount.unlocked) throw "vault_locked";
+    const raw = localStorage.getItem(mock.key);
+    if (raw === null) throw "read_failed";
+    const name = `vault-left-${Math.floor(Date.now() / 1000)}`;
+    localStorage.setItem(`${mock.key}:${name}`, raw);
+    localStorage.removeItem(mock.key);
+    return name;
+  },
+
+  /** Writes a PDF (the recovery kit) to a path from the save dialog. */
+  writePdf: async (path: string, bytes: Uint8Array): Promise<void> => {
+    if (isTauri) return invoke("write_pdf_file", { path, bytes: Array.from(bytes) });
+    throw "desktop_only";
+  },
+
   /** Writes a dated copy of the encrypted vault into `dir`, keeping the newest `keep` copies. */
   backupAuto: async (dir: string, stamp: string, keep: number): Promise<string> => {
     if (isTauri) return invoke("vault_backup_auto", { dir, stamp, keep });
@@ -756,6 +785,8 @@ export function errorMessage(e: unknown): string {
   if (!raw) return t("errors.unknown");
   const [code, ...rest] = raw.split(":");
   const detail = rest.join(":").trim();
+  // Server error codes (`api:<code>`) are always translated, never shown raw.
+  if (code === "api") return tDynamic(`errors.api.${detail}`, "") || t("errors.api.unknown");
   const text = tDynamic(`errors.${code}`, "");
   if (!text) return raw;
   return detail ? `${text}: ${detail}` : text;

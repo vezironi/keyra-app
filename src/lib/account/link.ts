@@ -1,0 +1,261 @@
+/**
+ * Moving a local vault into an account: linking it to a new account (sign-up) or importing
+ * it into an existing one (join). Pure apart from the injected `MoveDeps`, so the order of
+ * steps is testable: the local vault is only retired (`vault_retire`) after a sync that
+ * reached the server with nothing skipped and nothing left to upload. Nothing here deletes
+ * local data on a failure.
+ */
+import type { LegacyConversion, RecoveryKitResult, SkippedAttachment } from "../api";
+import type { Attachment, VaultData, VaultItem } from "../types";
+import { uid } from "../format";
+import { rebase, type CacheState, type SyncReport, type SyncResult } from "../sync/engine";
+import { freshCache, serializeCache } from "../sync/cache";
+import { normalizeIds, SYNCED_SETTINGS } from "../sync/records";
+
+const LEGACY_ID = /^[0-9a-f]{32}$/;
+
+/** A legacy attachment left out of the account copy, with the file name to show. */
+export interface DroppedAttachment extends SkippedAttachment {
+  name: string;
+}
+
+/** The local vault ready to go into an account. */
+export interface PreparedVault {
+  /** Server-valid ids, attachment entries pointing at the converted account files. */
+  data: VaultData;
+  /** New account attachment ids still to upload (`pendingUploads`). */
+  uploadIds: string[];
+  /** Legacy ids that were converted: only these legacy files are deleted on retire. */
+  retireIds: string[];
+  /** Legacy attachments that could not be converted (not in the account copy). */
+  skipped: DroppedAttachment[];
+}
+
+const isLegacy = (a: Attachment) => !a.fileKey && LEGACY_ID.test(a.id);
+
+/** Legacy (local-format) attachment ids referenced by items and trash, once each. */
+export function legacyAttachmentIds(data: VaultData): string[] {
+  const out = new Set<string>();
+  for (const i of [...data.items, ...data.trash]) for (const a of i.attachments) if (isLegacy(a)) out.add(a.id);
+  return [...out];
+}
+
+/**
+ * Points legacy attachment entries at their converted account files (`id`, `fileKey`).
+ * Entries that were not converted are dropped from this copy and returned in `dropped`
+ * (the legacy files stay with the local vault).
+ */
+export function rewriteAttachments(data: VaultData, conv: LegacyConversion): { data: VaultData; dropped: DroppedAttachment[] } {
+  const converted = new Map(conv.converted.map((c) => [c.legacyId, c]));
+  const reasons = new Map(conv.skipped.map((s) => [s.legacyId, s.reason]));
+  const dropped = new Map<string, DroppedAttachment>();
+  const rewrite = <T extends VaultItem>(item: T): T => {
+    if (!item.attachments.some(isLegacy)) return item;
+    const attachments: Attachment[] = [];
+    for (const a of item.attachments) {
+      if (!isLegacy(a)) {
+        attachments.push(a);
+        continue;
+      }
+      const c = converted.get(a.id);
+      if (c) attachments.push({ ...a, id: c.id, fileKey: c.fileKey });
+      else if (!dropped.has(a.id)) dropped.set(a.id, { legacyId: a.id, reason: reasons.get(a.id) ?? "attachment_missing", name: a.name });
+    }
+    return { ...item, attachments };
+  };
+  return { data: { ...data, items: data.items.map(rewrite), trash: data.trash.map(rewrite) }, dropped: [...dropped.values()] };
+}
+
+/** Normalizes ids and converts legacy attachments (local session required for `convert`). */
+export async function prepareLocalVault(data: VaultData, convert: (ids: string[]) => Promise<LegacyConversion>): Promise<PreparedVault> {
+  const norm = normalizeIds(data);
+  const legacy = legacyAttachmentIds(norm);
+  const conv = legacy.length ? await convert(legacy) : { converted: [], skipped: [] };
+  const { data: out, dropped } = rewriteAttachments(norm, conv);
+  const used = new Set(legacy);
+  const converted = conv.converted.filter((c) => used.has(c.legacyId));
+  return { data: out, uploadIds: converted.map((c) => c.id), retireIds: converted.map((c) => c.legacyId), skipped: dropped };
+}
+
+const nameKey = (name: string) => name.trim().toLocaleLowerCase();
+
+/**
+ * The local vault imported into an account's vault (`remote`, as pulled). Every local item,
+ * trash entry, subscription and collection gets a new uuid; folders and collections whose
+ * name matches an account one (case-insensitive, trimmed) are merged into it, the others are
+ * added under new ids. References (`folderId`, `collectionIds`, `cardId`, `loginId`, breach
+ * keys, reminder keys) follow. The account's records and synced prefs are kept as they are;
+ * local categories are unioned in; device-local fields and settings stay this device's.
+ */
+export function importIntoAccount(local: VaultData, remote: VaultData): VaultData {
+  const folderMap = new Map<string, string>();
+  const collectionMap = new Map<string, string>();
+  const itemMap = new Map<string, string>();
+  const subMap = new Map<string, string>();
+
+  const merge = <T extends { id: string; name: string }>(mine: T[], theirs: T[], map: Map<string, string>): T[] => {
+    const byName = new Map(theirs.map((x) => [nameKey(x.name), x.id]));
+    const added: T[] = [];
+    for (const x of mine) {
+      const match = byName.get(nameKey(x.name));
+      if (match) {
+        map.set(x.id, match);
+        continue;
+      }
+      const id = uid();
+      map.set(x.id, id);
+      byName.set(nameKey(x.name), id);
+      added.push({ ...x, id });
+    }
+    return added;
+  };
+  const folders = merge(local.folders, remote.folders, folderMap);
+  const collections = merge(local.collections, remote.collections, collectionMap);
+  for (const i of [...local.items, ...local.trash]) if (!itemMap.has(i.id)) itemMap.set(i.id, uid());
+  for (const s of local.subscriptions) if (!subMap.has(s.id)) subMap.set(s.id, uid());
+
+  const ref = (map: Map<string, string>, id: string | null) => (id === null ? null : (map.get(id) ?? null));
+  const item = <T extends VaultItem>(i: T): T => ({
+    ...i,
+    id: itemMap.get(i.id)!,
+    folderId: ref(folderMap, i.folderId),
+    collectionIds: [...new Set(i.collectionIds.map((c) => collectionMap.get(c)).filter((c): c is string => !!c))],
+  });
+
+  const categories = [...remote.categories];
+  const seen = new Set(categories.map(nameKey));
+  for (const c of local.categories) {
+    if (seen.has(nameKey(c))) continue;
+    seen.add(nameKey(c));
+    categories.push(c);
+  }
+
+  const breaches = { ...remote.breaches };
+  for (const [k, v] of Object.entries(local.breaches)) {
+    const id = itemMap.get(k);
+    if (id) breaches[id] = v;
+  }
+
+  const synced = Object.fromEntries(SYNCED_SETTINGS.map((k) => [k, remote.settings[k]]));
+  return {
+    ...local,
+    items: [...remote.items, ...local.items.map(item)],
+    trash: [...remote.trash, ...local.trash.map(item)],
+    folders: [...remote.folders, ...folders],
+    collections: [...remote.collections, ...collections],
+    subscriptions: [...remote.subscriptions, ...local.subscriptions.map((s) => ({ ...s, id: subMap.get(s.id)!, cardId: ref(itemMap, s.cardId), loginId: ref(itemMap, s.loginId) }))],
+    categories,
+    breaches,
+    settings: { ...local.settings, ...synced },
+    // `${subscriptionId}:${date}` and `card:${cardId}:${expiry}` reminder keys.
+    notified: local.notified.map((n) =>
+      n
+        .split(":")
+        .map((part) => subMap.get(part) ?? itemMap.get(part) ?? part)
+        .join(":"),
+    ),
+  };
+}
+
+/** What a move's sync run means for the local vault. */
+export type MoveOutcome = "done" | "partial" | "failed";
+
+/**
+ * `done`: the run reached the server with nothing skipped, nothing pending and no error.
+ * `failed`: nothing reached the server (in this run or an earlier one of the same move).
+ * `partial`: anything in between.
+ */
+export function classify(report: SyncReport, state: CacheState, pushedBefore: boolean): MoveOutcome {
+  if (!report.error && !report.incomplete && report.skipped.length === 0 && state.pendingUploads.length === 0) return "done";
+  return report.pushed > 0 || pushedBefore ? "partial" : "failed";
+}
+
+export interface MoveDeps {
+  /** One engine run (`sync(state, data, transport)`). */
+  sync: (state: CacheState, data: VaultData) => Promise<SyncResult>;
+  /** `account_save`. */
+  save: (cache: string) => Promise<void>;
+  /** Local attachment copies the run made unreferenced (`applyRemovals`). */
+  removeLocal: (ids: string[]) => Promise<void>;
+  /** `vault_retire(legacyIds)`: deletes `vault.keyra` and those legacy files. */
+  retire: (legacyIds: string[]) => Promise<void>;
+  /** `account_forget`: back to the local vault. */
+  forget: () => Promise<void>;
+}
+
+export interface MoveResult {
+  outcome: MoveOutcome;
+  state: CacheState;
+  data: VaultData;
+  /** The sync error (`offline`, `api:...`), when there was one. */
+  error?: string;
+  /** `done`, but the local vault was kept: attachments were skipped, or retiring it failed. */
+  keptLocal?: boolean;
+  /** Retiring the local vault failed with this code (the account is fine). */
+  retireError?: string;
+  /** Something reached the server: a retry can never be `failed`. */
+  pushed: boolean;
+}
+
+/**
+ * Syncs the account cache, persists the result, and then: `done` retires the local vault
+ * (unless attachments were skipped), `failed` forgets the account on this device (the
+ * local vault stays), `partial` keeps both for a retry (call again with the returned state).
+ */
+export async function finishMove(prepared: PreparedVault, state: CacheState, data: VaultData, deps: MoveDeps, pushedBefore = false): Promise<MoveResult> {
+  const r = await deps.sync(state, data);
+  const rb = rebase(r, data);
+  await deps.save(serializeCache(rb.state, rb.data));
+  await deps.removeLocal(rb.removeLocal);
+  const pushed = pushedBefore || r.report.pushed > 0;
+  const outcome = classify(r.report, rb.state, pushedBefore);
+  const base = { state: rb.state, data: rb.data, error: r.report.error, pushed };
+  if (outcome === "failed") {
+    await deps.forget();
+    return { ...base, outcome };
+  }
+  if (outcome === "partial") return { ...base, outcome };
+  if (prepared.skipped.length > 0) return { ...base, outcome, keptLocal: true };
+  try {
+    await deps.retire(prepared.retireIds);
+    return { ...base, outcome };
+  } catch (e) {
+    return { ...base, outcome, keptLocal: true, retireError: typeof e === "string" ? e : "unknown" };
+  }
+}
+
+export type LinkResult = (MoveResult & { kit: RecoveryKitResult }) | { outcome: "notSaved"; kit: RecoveryKitResult };
+
+/**
+ * Links a local vault to a new account: `signup(cache)` (= `account_signup_finish` with the
+ * prepared vault as the cache) then `finishMove`. A rejected sign-up changes nothing; once
+ * it succeeded this never rejects (the kit is always returned). When
+ * the server took the account but this device's file could not be written, the session is
+ * still the local one: show the kit, then sign in (join).
+ */
+export async function linkLocalVault(prepared: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>, deps: MoveDeps): Promise<LinkResult> {
+  const state: CacheState = { ...freshCache(prepared.data), pendingUploads: [...prepared.uploadIds] };
+  const kit = await signup(serializeCache(state, prepared.data));
+  if (!kit.localSaved) return { outcome: "notSaved", kit };
+  try {
+    return { ...(await finishMove(prepared, state, prepared.data, deps)), kit };
+  } catch (e) {
+    // The account exists now, so the kit must reach the user: report a retryable move.
+    return { outcome: "partial", state, data: prepared.data, error: typeof e === "string" ? e : "unknown", pushed: false, kit };
+  }
+}
+
+/**
+ * Imports a local vault into an existing account whose vault was just pulled (`remote`).
+ * Never rejects: a failure is a `partial` result whose state holds the merged vault, so a
+ * retry (`finishMove` on it) pushes the same new ids instead of importing a second copy.
+ */
+export async function joinLocalVault(prepared: PreparedVault, remoteState: CacheState, remote: VaultData, deps: MoveDeps): Promise<MoveResult> {
+  const data = importIntoAccount(prepared.data, remote);
+  const state: CacheState = { ...remoteState, data, pendingUploads: [...new Set([...remoteState.pendingUploads, ...prepared.uploadIds])] };
+  try {
+    return await finishMove(prepared, state, data, deps);
+  } catch (e) {
+    return { outcome: "partial", state, data, error: typeof e === "string" ? e : "unknown", pushed: true };
+  }
+}
