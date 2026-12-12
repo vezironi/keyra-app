@@ -31,6 +31,8 @@ import { LockScreen, type LockAction } from "./pages/LockScreen";
 import { SignUpFlow } from "./pages/account/SignUpFlow";
 import { SignInFlow } from "./pages/account/SignInFlow";
 import { RecoveryFlow } from "./pages/account/RecoveryFlow";
+import { AfterSignIn } from "./pages/account/moves";
+import { SignOutDialog } from "./components/SignOutDialog";
 import { Dashboard } from "./pages/Dashboard";
 import { VaultPage } from "./pages/vault/VaultPage";
 import { SubscriptionsPage } from "./pages/subscriptions/SubscriptionsPage";
@@ -51,7 +53,9 @@ type Phase =
   /** Sign-up, sign-in or recovery; `local` is the unlocked local vault when started from Settings. */
   | ({ kind: "onboarding" } & FlowContext)
   /** Account mode: the cache opened but is not a cache the engine can use. */
-  | { kind: "cacheError" };
+  | { kind: "cacheError" }
+  /** Account mode: move a leftover `vault.keyra` into the open account (Settings -> Account). */
+  | { kind: "importLocal"; accountPassword: string };
 
 type FlowKind = AccountFlow | "recover";
 
@@ -274,6 +278,15 @@ export default function App() {
     setPhase({ kind: "unlocked", data: account.data, account, session: Date.now(), downloading: true });
   };
 
+  /** Signed out or the account was deleted: back to the first-run screen (or a local vault left here). */
+  const onSignedOut = useCallback(async () => {
+    clearGeneratorHistory();
+    setSearchOpen(false);
+    const s = await api.status().catch(() => null);
+    mode.current = s?.mode === "account" ? "account" : "local";
+    setPhase(s && (s.mode === "account" || s.exists) ? { kind: "locked", mode: mode.current } : { kind: "setup" });
+  }, []);
+
   /** Cache error: remove the account from this device. */
   const signOut = async () => {
     await api.account.logout();
@@ -343,6 +356,19 @@ export default function App() {
         />
       )}
       {phase.kind === "cacheError" && <CacheError onRedownload={redownload} onSignOut={signOut} />}
+      {phase.kind === "importLocal" && (
+        <AfterSignIn
+          key={`${lang}-import`}
+          accountPassword={phase.accountPassword}
+          localExists
+          keepAccount
+          onDone={onFlowDone}
+          onRolledBack={() => {
+            mode.current = "account";
+            setPhase({ kind: "locked", mode: "account" });
+          }}
+        />
+      )}
       {phase.kind === "unlocked" && (
         <VaultProvider
           key={phase.session}
@@ -350,6 +376,11 @@ export default function App() {
           account={phase.account}
           onLock={onLock}
           onDeleted={onDeleted}
+          onSignedOut={() => void onSignedOut()}
+          onImportLocal={(accountPassword) => {
+            setSearchOpen(false);
+            setPhase({ kind: "importLocal", accountPassword });
+          }}
           onAccountFlow={(flow, data) => void startFlow(flow, { local: data })}
           toast={toast}
           openSearch={() => setSearchOpen(true)}
@@ -446,7 +477,7 @@ function Shell({
       if (failed || !backupDue(autoBackupDays, autoBackupDir, lastAutoBackup.current)) return;
       try {
         if (mode === "account") await saveNow();
-        const at = await writeAutoBackup(autoBackupDir, autoBackupKeep, mode === "account" ? { data: vault.current, days: autoBackupDays } : undefined);
+        const at = await writeAutoBackup(autoBackupDir, autoBackupKeep, mode === "account" ? { data: vault.current } : undefined);
         update((d) => ({ ...d, lastAutoBackup: at }));
       } catch (e) {
         // Report once per session instead of every hour.
@@ -558,6 +589,7 @@ function Shell({
       </div>
       <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
       {mode === "account" && <ReloginDialog />}
+      {mode === "account" && <SignOutDialog />}
       {downloading && !sync.firstRunDone && (
         <div className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-canvas text-fg-3">
           <Loader2 className="animate-spin" />

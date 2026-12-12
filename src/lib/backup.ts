@@ -23,22 +23,14 @@ export function attachmentIds(data: VaultData): string[] {
 }
 
 /**
- * Account mode: the cache file is already encrypted, so `account_export` needs no password.
- * It cannot prune old copies, so the copies rotate through `keep` fixed names instead
- * (slot = backup period number mod `keep`): at most `keep` files, the oldest overwritten.
- */
-function accountBackupPath(dir: string, days: number, keep: number, now = Date.now()): string {
-  const slot = Math.floor(now / (Math.max(1, days) * DAY)) % Math.max(1, keep);
-  const sep = dir.includes("\\") ? "\\" : "/";
-  return `${dir.replace(/[\\/]+$/, "")}${sep}keyra-auto-account-${slot + 1}.keyra`;
-}
-
-/**
  * Writes an automatic backup and returns its timestamp for `lastAutoBackup`. With `account`
- * (account mode) the account cache is exported instead of the local vault file.
+ * (account mode) the account cache is exported instead (`keyra-account-<utc stamp>.keyra`,
+ * no password needed: the file is already encrypted), and older copies of that pattern
+ * beyond `keep` are pruned in Rust; the copies of the former fixed slots
+ * (`keyra-auto-account-<n>.keyra`) are left alone.
  */
-export async function writeAutoBackup(dir: string, keep: number, account?: { data: VaultData; days: number }): Promise<string> {
-  if (account) await api.account.exportTo(accountBackupPath(dir, account.days, keep), attachmentIds(account.data));
+export async function writeAutoBackup(dir: string, keep: number, account?: { data: VaultData }): Promise<string> {
+  if (account) await api.account.backupAuto(dir, keep, attachmentIds(account.data));
   else await api.backupAuto(dir, stamp(), keep);
   return nowIso();
 }

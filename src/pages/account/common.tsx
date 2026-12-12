@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ChevronDown, Loader2, type LucideIcon } from "lucide-react";
 import { Button, Field, Input, SecretInput } from "@/components/kit";
 import { LogoMark } from "@/components/Logo";
-import { DEFAULT_SERVER, errorMessage, type MailLang } from "@/lib/api";
+import { DEFAULT_SERVER, errorParts, type MailLang } from "@/lib/api";
 import { cn } from "@/lib/format";
 import { passwordStrength, strengthColor, strengthLabel } from "@/lib/password";
 import { getLanguage, t } from "@/i18n";
@@ -51,9 +51,16 @@ export function FlowCard({
   );
 }
 
+/** A translated error; a server code without copy of its own is shown small beside it. */
 export function ErrorText({ error }: { error: unknown }) {
   if (!error) return null;
-  return <p className="text-sm font-medium text-red-600 dark:text-red-400">{errorMessage(error)}</p>;
+  const { text, code } = errorParts(error);
+  return (
+    <p className="text-sm font-medium text-red-600 dark:text-red-400">
+      {text}
+      {code && <span className="ml-1.5 font-mono text-[11px] opacity-70">{code}</span>}
+    </p>
+  );
 }
 
 export function Notice({ children, tone = "info" }: { children: ReactNode; tone?: "info" | "warn" }) {

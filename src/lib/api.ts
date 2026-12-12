@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { disable as autostartDisable, enable as autostartEnable, isEnabled as autostartEnabled } from "@tauri-apps/plugin-autostart";
-import { t, tDynamic } from "@/i18n";
 import { DEMO_PASSWORD, DEMO_STORAGE_KEY, demoVault, isDemo } from "./demo";
 
 export type VaultMode = "none" | "local" | "account";
@@ -150,6 +149,41 @@ export interface LegacyConversion {
 /** `account.exportTo`: referenced attachments that could not be fetched and are not in the backup. */
 export interface AccountExportResult {
   missing: string[];
+}
+
+/** `account.backupAuto`: the file written, plus attachments that could not be bundled. */
+export interface AccountBackupResult extends AccountExportResult {
+  path: string;
+}
+
+/** A file an earlier flow left in the data dir (src-tauri/src/account/leftovers.rs). */
+export interface Leftover {
+  name: string;
+  /** `vault-left-*.keyra` (a local vault kept aside) or `account-replaced-*.keyra` (another account's file). */
+  kind: "vaultLeft" | "accountReplaced";
+  size: number;
+  modifiedMs: number | null;
+}
+
+/** `GET /v1/account`. */
+export interface AccountInfo {
+  email: string;
+  totpEnabled: boolean;
+  storageUsed: number;
+  storageQuota: number;
+  recordBytes: number;
+  recordQuota: number;
+  /** ISO time of the earliest deletion (an email-only deletion request), or null. */
+  deletionScheduledFor: string | null;
+}
+
+/** An entry of `GET /v1/account/sessions`. */
+export interface AccountSession {
+  id: string;
+  deviceName: string;
+  createdAt: string;
+  lastUsedAt: string;
+  current: boolean;
 }
 
 export interface ShellConfig {
@@ -782,21 +816,35 @@ export const api = {
       if (isTauri) return invoke("account_attachment_list");
       return mockServer.request("GET", "/v1/attachments", undefined) as RemoteAttachment[];
     },
+
+    /** The attachment files stored on this device (for the stale-copy cleanup). */
+    attachmentLocalIds: async (): Promise<{ id: string; modifiedMs: number | null }[]> => {
+      if (isTauri) return invoke("account_attachment_local_ids");
+      return [];
+    },
+
+    /** `vault-left-*.keyra` and `account-replaced-*.keyra` files in the data dir. */
+    leftovers: async (): Promise<Leftover[]> => {
+      if (isTauri) return invoke("account_leftovers");
+      return [];
+    },
+
+    /** Deletes one leftover by its exact name (any other name is refused). */
+    leftoverDelete: async (name: string): Promise<void> => {
+      if (isTauri) return invoke("account_leftover_delete", { name });
+      throw "desktop_only";
+    },
+
+    /**
+     * Automatic account backup: `keyra-account-<utc stamp>.keyra` in `dir`, keeping the newest
+     * `keep`; `ids` are the referenced attachments (missing ones are fetched first).
+     */
+    backupAuto: async (dir: string, keep: number, ids: string[]): Promise<AccountBackupResult> => {
+      if (isTauri) return invoke("account_backup_auto", { dir, keep, ids });
+      throw "desktop_only";
+    },
   },
 };
 
-/**
- * The backend reports errors as stable codes (`wrong_password`, or `write_failed:<os detail>`),
- * which are translated here so messages follow the UI language.
- */
-export function errorMessage(e: unknown): string {
-  const raw = typeof e === "string" ? e : e instanceof Error ? e.message : "";
-  if (!raw) return t("errors.unknown");
-  const [code, ...rest] = raw.split(":");
-  const detail = rest.join(":").trim();
-  // Server error codes (`api:<code>`) are always translated, never shown raw.
-  if (code === "api") return tDynamic(`errors.api.${detail}`, "") || t("errors.api.unknown");
-  const text = tDynamic(`errors.${code}`, "");
-  if (!text) return raw;
-  return detail ? `${text}: ${detail}` : text;
-}
+/** Translated error text (see errors.ts); re-exported so callers keep importing it from here. */
+export { errorMessage, errorParts } from "./errors";

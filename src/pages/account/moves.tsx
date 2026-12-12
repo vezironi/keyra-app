@@ -27,15 +27,18 @@ function countingTransport(onPulled?: (n: number) => void): Transport {
   };
 }
 
-/** `MoveDeps` over the open account session. */
-export function moveDeps(onPulled?: (n: number) => void): MoveDeps {
+/**
+ * `MoveDeps` over the open account session. `keepAccount`: a failed move leaves the account
+ * on this device (importing a leftover local vault into an account already in use).
+ */
+export function moveDeps(onPulled?: (n: number) => void, keepAccount = false): MoveDeps {
   const tr = countingTransport(onPulled);
   return {
     sync: (state, data) => runEngine(state, data, tr),
     save: (cache) => api.account.save(cache),
     removeLocal: (ids) => applyRemovals(tr, ids),
     retire: (ids) => api.vaultRetire(ids),
-    forget: () => api.account.forget(),
+    forget: () => (keepAccount ? Promise.resolve() : api.account.forget()),
   };
 }
 
@@ -90,9 +93,11 @@ export function MoveOutcomeView({
   result,
   onDone,
   onRolledBack,
+  keepAccount,
 }: {
   prepared: PreparedVault;
   result: MoveResult;
+  keepAccount?: boolean;
   onDone: (state: CacheState, note?: string) => void;
   onRolledBack: () => void;
 }) {
@@ -112,7 +117,7 @@ export function MoveOutcomeView({
     setBusy(true);
     setError("");
     try {
-      setCurrent(await finishMove(prepared, current.state, current.data, moveDeps(), current.pushed));
+      setCurrent(await finishMove(prepared, current.state, current.data, moveDeps(undefined, keepAccount), current.pushed));
     } catch (e) {
       setError(e);
     } finally {
@@ -177,9 +182,12 @@ export function AfterSignIn({
   local,
   onDone,
   onRolledBack,
+  keepAccount,
 }: {
   accountPassword: string;
   localExists: boolean;
+  /** A leftover local vault into an account already in use here: a failure never forgets it. */
+  keepAccount?: boolean;
   /** The local vault already in memory (link/join started from Settings). */
   local?: VaultData;
   onDone: (state: CacheState, note?: string) => void;
@@ -199,7 +207,7 @@ export function AfterSignIn({
       const pulled = await pullFresh((count) => setStage({ kind: "busy", title: t("onboard.pull.title"), count }));
       if (pulled.error) throw pulled.error;
       setStage({ kind: "busy", title: t("onboard.move.progress") });
-      setStage({ kind: "outcome", prepared, result: await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps()) });
+      setStage({ kind: "outcome", prepared, result: await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keepAccount)) });
     } catch (e) {
       setError(e);
       setStage({ kind: "choose" });
@@ -260,7 +268,7 @@ export function AfterSignIn({
     case "skipped":
       return <SkippedList prepared={stage.prepared} onContinue={() => move(stage.prepared)} />;
     case "outcome":
-      return <MoveOutcomeView prepared={stage.prepared} result={stage.result} onDone={onDone} onRolledBack={onRolledBack} />;
+      return <MoveOutcomeView prepared={stage.prepared} result={stage.result} onDone={onDone} onRolledBack={onRolledBack} keepAccount={keepAccount} />;
     case "localPassword":
       return (
         <FlowCard title={t("onboard.join.localPassword")} description={t("onboard.join.localPasswordDesc")} onBack={() => setStage({ kind: "choose" })} onSubmit={unlockLocal}>

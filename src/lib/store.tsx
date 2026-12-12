@@ -8,6 +8,8 @@ import { createTransport } from "./sync/transport";
 import { serializeCache } from "./sync/cache";
 import { canonicalJson } from "./sync/records";
 import { createWriteQueue } from "./writeQueue";
+import { signOutCheck, type SignOutCheck } from "./account/signout";
+import { staleLocalAttachments } from "./account/cleanup";
 import { t } from "@/i18n";
 
 export type SaveState = "saved" | "saving" | "error";
@@ -40,6 +42,24 @@ export interface SyncInfo {
   requireRelogin: () => void;
 }
 
+/** Account mode: leaving the account on this device (Settings, the sidebar menu, Devices). */
+export interface SignOutInfo {
+  /** The sign-out dialog (with the guard) is open. */
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  /** Writes pending edits, then whether anything is not on the server yet. */
+  check: () => Promise<SignOutCheck>;
+  /**
+   * Signs out: `POST /v1/auth/logout` (best effort) and `account_forget` (the account file
+   * and its attachment store), then the first-run screen. Refused with `unsynced` while the
+   * guard blocks, unless `force` (only offered when every blocker is a skipped record). Never
+   * touches a local vault file kept aside.
+   */
+  run: (force?: boolean) => Promise<void>;
+  /** The account was deleted (already forgotten by `account_delete`): stop and leave. */
+  gone: () => void;
+}
+
 export interface Nav {
   page: Page;
   /** Item or subscription to select when the page opens. */
@@ -67,6 +87,7 @@ interface VaultContextValue {
   /** `account`: the vault is the account cache and syncs. */
   mode: "local" | "account";
   sync: SyncInfo;
+  signOut: SignOutInfo;
   nav: Nav;
   navigate: (page: Page, focusId?: string, filter?: VaultFilter) => void;
   back: () => void;
@@ -86,6 +107,12 @@ interface VaultContextValue {
    * (`signup` links this vault to a new account, `signin` joins an existing one).
    */
   startAccountFlow: (flow: AccountFlow) => Promise<void>;
+  /**
+   * Account mode: move the leftover `vault.keyra` into the account. Checks the master
+   * password, refuses with `unsynced` while the guard blocks (the import starts from a fresh
+   * pull), then leaves the vault for the join import flow.
+   */
+  importLocal: (accountPassword: string) => Promise<void>;
 }
 
 export type AccountFlow = "signup" | "signin";
@@ -104,6 +131,10 @@ interface ProviderProps {
   account?: CacheState;
   onLock: () => void;
   onDeleted: () => void;
+  /** Account mode: signed out or deleted; the account is gone from this device. */
+  onSignedOut?: () => void;
+  /** Account mode: leave the vault to import the leftover local vault (see `importLocal`). */
+  onImportLocal?: (accountPassword: string) => void;
   /** Local mode: open the account flow with the vault as it is now (already saved). */
   onAccountFlow?: (flow: AccountFlow, data: VaultData) => void;
   toast: VaultContextValue["toast"];
@@ -133,7 +164,7 @@ function issuesOf(skipped: string[], undecryptable: string[] = []): SyncIssue[] 
   return [...out.values()];
 }
 
-export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFlow, toast, openSearch, children }: ProviderProps) {
+export function VaultProvider({ initial, account, onLock, onDeleted, onSignedOut, onImportLocal, onAccountFlow, toast, openSearch, children }: ProviderProps) {
   const [data, setData] = useState(initial);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [savedAt, setSavedAt] = useState(() => Date.now());
@@ -156,12 +187,17 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFl
   const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
   const [lastSyncedAt, setLastSyncedAt] = useState(0);
   const [issues, setIssues] = useState<SyncIssue[]>(() => issuesOf([], account?.undecryptable));
+  const issuesRef = useRef(issues);
+  issuesRef.current = issues;
   const [syncError, setSyncError] = useState("");
   const [reloginOpen, setReloginOpen] = useState(false);
   /** The last settled status, so a toast fires once per transition, not per retry. */
   const settled = useRef<SyncStatus>("idle");
   /** Set by a re-login error until `relogged()`: no run result may clear it. */
   const reloginNeeded = useRef(false);
+  /** The stale local attachment cleanup ran this session. */
+  const cleaned = useRef(false);
+  const [signOutOpen, setSignOutOpen] = useState(false);
 
   /**
    * Persists `d`: the local vault file, or the account cache paired with the sync state of
@@ -236,6 +272,27 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFl
     [toast],
   );
 
+  /**
+   * After the session's first complete sync: deletes local attachment copies nothing
+   * references (abandoned links or joins, a crash before `applyRemovals`), older than 24 h.
+   */
+  const removeStaleAttachments = async (tr: Transport) => {
+    try {
+      const local = await api.account.attachmentLocalIds();
+      const st = cacheState.current;
+      if (!st || transport.current !== tr) return;
+      const stale = staleLocalAttachments(local, dataRef.current, st.pendingUploads, Date.now(), st.undecryptable);
+      for (const id of stale) {
+        if (transport.current !== tr) return;
+        // Re-checked per file: the vault may have gained a reference meanwhile (a sync, an undo).
+        const again = staleLocalAttachments([{ id, modifiedMs: 0 }], dataRef.current, cacheState.current?.pendingUploads ?? [id], Date.now());
+        if (again.length) await tr.removeLocalAttachment(id).catch(() => {});
+      }
+    } catch {
+      /* a stray file only; next session tries again */
+    }
+  };
+
   /** One engine run: sync, rebase onto the vault as it is now, persist, then drop local copies. */
   const runSync = async (): Promise<RunOutcome> => {
     const tr = transport.current;
@@ -286,7 +343,13 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFl
       return "stop";
     }
     if (!err) {
-      if (!r.report.incomplete) setLastSyncedAt(Date.now());
+      if (!r.report.incomplete) {
+        setLastSyncedAt(Date.now());
+        if (!cleaned.current) {
+          cleaned.current = true;
+          void removeStaleAttachments(tr);
+        }
+      }
       settle("idle");
       return r.report.incomplete ? "incomplete" : "ok";
     }
@@ -378,6 +441,57 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFl
     [flush, onDeleted],
   );
 
+  /** Stops syncing for good (sign-out, deletion): a run finishing after this is dropped. */
+  const stopSession = useCallback(() => {
+    scheduler.current?.dispose();
+    scheduler.current = null;
+    transport.current = null;
+    window.clearTimeout(timer.current);
+    window.clearTimeout(clipTimer.current);
+  }, []);
+
+  const checkSignOut = useCallback(async (): Promise<SignOutCheck> => {
+    window.clearTimeout(timer.current);
+    await flush();
+    const st = cacheState.current;
+    if (!st) return { blocked: false };
+    return signOutCheck(st, dataRef.current, issuesRef.current);
+  }, [flush]);
+
+  const runSignOut = useCallback(
+    async (force = false) => {
+      if (!account) return;
+      const c = await checkSignOut();
+      if (c.blocked && !(force && c.issueOnly)) throw "unsynced";
+      stopSession();
+      await api.account.logout();
+      setSignOutOpen(false);
+      onSignedOut?.();
+    },
+    [account, checkSignOut, stopSession, onSignedOut],
+  );
+
+  const accountGone = useCallback(() => {
+    stopSession();
+    // The account file is gone: a queued edit has nowhere to go (account_save would refuse).
+    pending.current = null;
+    setSignOutOpen(false);
+    onSignedOut?.();
+  }, [stopSession, onSignedOut]);
+
+  const importLocal = useCallback(
+    async (accountPassword: string) => {
+      if (!account || !onImportLocal) return;
+      // Checks the password (reopening the same session); `wrong_password` otherwise.
+      await api.account.unlock(accountPassword);
+      if ((await checkSignOut()).blocked) throw "unsynced";
+      stopSession();
+      await writes.current.idle();
+      onImportLocal(accountPassword);
+    },
+    [account, onImportLocal, checkSignOut, stopSession],
+  );
+
   const saveNow = useCallback(async () => {
     window.clearTimeout(timer.current);
     await flush();
@@ -454,9 +568,11 @@ export function VaultProvider({ initial, account, onLock, onDeleted, onAccountFl
     requireRelogin,
   };
 
+  const signOut: SignOutInfo = { open: signOutOpen, setOpen: setSignOutOpen, check: checkSignOut, run: runSignOut, gone: accountGone };
+
   return (
     <VaultContext.Provider
-      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow }}
+      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, signOut, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch, addPendingUpload, startAccountFlow, importLocal }}
     >
       {children}
     </VaultContext.Provider>

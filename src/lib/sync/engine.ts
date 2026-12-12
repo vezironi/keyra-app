@@ -167,15 +167,22 @@ function dirty(key: string, local: PlainRecord | undefined, synced: Record<strin
 }
 
 /**
+ * The keys (`kind:id`) whose local version differs from what the server last confirmed
+ * (absent locally = an unpushed delete). Throws when the vault cannot be split.
+ */
+export function unsyncedKeys(state: CacheState, data: VaultData): string[] {
+  const cur = localRecords(state.synced, data);
+  return [...new Set([...cur.keys(), ...Object.keys(state.synced)])].filter((k) => dirty(k, cur.get(k), state.synced));
+}
+
+/**
  * True when any record differs from what the server last confirmed, or an upload is pending
  * (sign-out guard). Fails closed: a vault that cannot be split counts as unsynced.
  */
 export function hasUnsynced(state: CacheState, data: VaultData): boolean {
   if (state.pendingUploads.length > 0) return true;
   try {
-    const cur = localRecords(state.synced, data);
-    for (const k of new Set([...cur.keys(), ...Object.keys(state.synced)])) if (dirty(k, cur.get(k), state.synced)) return true;
-    return false;
+    return unsyncedKeys(state, data).length > 0;
   } catch {
     return true;
   }

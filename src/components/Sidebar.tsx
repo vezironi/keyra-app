@@ -9,9 +9,12 @@ import {
   LayoutDashboard,
   LayoutGrid,
   Library,
+  LogOut,
   Pencil,
   Plus,
   Repeat,
+  RotateCcw,
+  Settings as SettingsIcon,
   Star,
   Trash2,
   Wallet,
@@ -23,6 +26,8 @@ import { cn, initials, nowIso, relativeSince, uid } from "../lib/format";
 import { analyze } from "../lib/security";
 import { useVault, type SyncIssue } from "../lib/store";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { api } from "../lib/api";
 import { ITEM_TYPES, TYPE_COLOR, TYPE_ICON } from "./visuals";
 import { t, tDynamic } from "@/i18n";
 
@@ -273,8 +278,12 @@ function SyncIssues({ issues, data }: { issues: SyncIssue[]; data: VaultData }) 
 }
 
 export function Sidebar() {
-  const { nav, navigate, data, saveState, savedAt, mode, sync } = useVault();
+  const { nav, navigate, data, saveState, savedAt, mode, sync, signOut } = useVault();
   useTick();
+  const [accountEmail, setAccountEmail] = useState("");
+  useEffect(() => {
+    if (mode === "account") api.account.status().then((s) => setAccountEmail(s.email ?? ""), () => {});
+  }, [mode]);
 
   const vaultActive = (f: VaultFilter) => nav.page === "vault" && JSON.stringify(nav.filter ?? { kind: "all" }) === JSON.stringify(f);
   const pageRow = (page: Page, label: string, icon: ReactNode, extra?: { count?: number; badge?: number }) => (
@@ -289,7 +298,7 @@ export function Sidebar() {
   // The vault has no account; the first identity (or nothing) stands in for one.
   const identity = data.items.find((i) => i.type === "identity");
   const who = identity?.type === "identity" ? identity.email || [identity.firstName, identity.lastName].filter(Boolean).join(" ") : "";
-  const display = who || "Keyra";
+  const display = (mode === "account" && accountEmail) || who || "Keyra";
   const status =
     saveState === "saving" ? t("ui.saving") : saveState === "error" ? t("ui.saveFailed") : t("ui.savedAgo", { when: relativeSince(savedAt) });
 
@@ -324,6 +333,29 @@ export function Sidebar() {
       : saveState === "saving"
         ? "bg-amber-500 animate-pulse"
         : "bg-emerald-500";
+
+  /** The avatar footer: opens Settings (local mode) or the account menu (account mode). */
+  const footerButton = (onClick: (() => void) | undefined) => (
+    <button
+      type="button"
+      data-page="settings"
+      onClick={onClick}
+      title={account ? accountEmail || undefined : t("ui.openSettings")}
+      className={cn("shrink-0 flex items-center gap-3 px-4 h-[66px] border-t border-line text-left cursor-pointer transition-colors", nav.page === "settings" ? "bg-selected" : "hover:bg-hover")}
+    >
+      <span className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-white text-[13px] font-semibold" style={{ background: "linear-gradient(180deg, #8a93aa, #6f7891)" }}>
+        {initials(display.split("@")[0].replace(/[._-]+/g, " "))}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block text-[13.5px] font-semibold text-fg truncate">{display}</span>
+        <span className="flex items-center gap-1.5 text-[12.5px] text-fg-3">
+          <span className={cn("w-[7px] h-[7px] rounded-full shrink-0", dot)} />
+          <span className="truncate">{account ? syncText : who ? status : `${t("ui.localVault")} · ${status}`}</span>
+          {account && sync.issues.length > 0 && <SyncIssues issues={sync.issues} data={data} />}
+        </span>
+      </span>
+    </button>
+  );
 
   return (
     <aside className="w-[248px] shrink-0 h-full flex flex-col bg-canvas border-r border-line">
@@ -386,25 +418,28 @@ export function Sidebar() {
         </ul>
       </nav>
 
-      <button
-        type="button"
-        data-page="settings"
-        onClick={() => (account && sync.status === "relogin" ? sync.setReloginOpen(true) : navigate("settings"))}
-        title={account && sync.status === "relogin" ? t("sync.reloginDialog.title") : t("ui.openSettings")}
-        className={cn("shrink-0 flex items-center gap-3 px-4 h-[66px] border-t border-line text-left cursor-pointer transition-colors", nav.page === "settings" ? "bg-selected" : "hover:bg-hover")}
-      >
-        <span className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-white text-[13px] font-semibold" style={{ background: "linear-gradient(180deg, #8a93aa, #6f7891)" }}>
-          {initials(display.split("@")[0].replace(/[._-]+/g, " "))}
-        </span>
-        <span className="min-w-0 flex-1">
-          <span className="block text-[13.5px] font-semibold text-fg truncate">{display}</span>
-          <span className="flex items-center gap-1.5 text-[12.5px] text-fg-3">
-            <span className={cn("w-[7px] h-[7px] rounded-full shrink-0", dot)} />
-            <span className="truncate">{account ? syncText : who ? status : `${t("ui.localVault")} · ${status}`}</span>
-            {account && sync.issues.length > 0 && <SyncIssues issues={sync.issues} data={data} />}
-          </span>
-        </span>
-      </button>
+      {account ? (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>{footerButton(undefined)}</DropdownMenuTrigger>
+          <DropdownMenuContent side="top" align="start" className="w-56">
+            <DropdownMenuLabel className="truncate text-xs font-medium text-fg-3">{accountEmail || display}</DropdownMenuLabel>
+            <DropdownMenuSeparator />
+            {sync.status === "relogin" && (
+              <DropdownMenuItem onSelect={() => sync.setReloginOpen(true)}>
+                <RotateCcw /> {t("sync.reloginDialog.title")}
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuItem onSelect={() => navigate("settings")}>
+              <SettingsIcon /> {t("ui.openSettings")}
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => signOut.setOpen(true)}>
+              <LogOut /> {t("settings.account.signOut.button")}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      ) : (
+        footerButton(() => navigate("settings"))
+      )}
     </aside>
   );
 }

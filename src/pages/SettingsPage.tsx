@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
-import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserPlus, UserRound, UserX, X, LogIn, type LucideIcon } from "lucide-react";
+import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserRound, UserX, X, type LucideIcon } from "lucide-react";
 import type { AppFont, Settings } from "@/lib/types";
 import { needsRelogin, useVault } from "@/lib/store";
 import { api, errorMessage, isTauri, BROWSER_PORT, CHROME_STORE_URL, type BrowserClient } from "@/lib/api";
@@ -10,9 +10,9 @@ import { mergeImport, parseExport, type ImportSource, type ParsedImport } from "
 import { attachmentIds, writeAutoBackup } from "@/lib/backup";
 import { findUpdate, promptUpdate } from "@/lib/updater";
 import { getVersion } from "@tauri-apps/api/app";
-import { isDemo } from "@/lib/demo";
 import { fetchRates } from "@/lib/rates";
 import { openExternal } from "@/pages/vault/ItemDetail";
+import { AccountSection, CoffeeRow } from "@/pages/account/AccountSection";
 import { reconcile } from "@/lib/subscriptions";
 import { cn, formatDate, relativeTime, todayKey, type DateFormat } from "@/lib/format";
 import { LANGUAGES, detectLanguage, t, type TKey } from "@/i18n";
@@ -112,7 +112,7 @@ export function SettingsPage() {
               {section === "general" && <GeneralSection draft={draft} set={set} />}
               {section === "appearance" && <AppearanceSection draft={draft} set={set} />}
               {section === "notifications" && <NotificationsSection draft={draft} set={set} />}
-              {section === "security" && <SecuritySection draft={draft} set={set} />}
+              {section === "security" && <SecuritySection draft={draft} set={set} toAccount={() => setSection("account")} />}
               {section === "desktop" && <DesktopSection draft={draft} set={set} />}
               {section === "browser" && <BrowserSection draft={draft} set={set} />}
               {section === "subscriptions" && <SubscriptionsSection draft={draft} setDraft={setDraft} set={set} />}
@@ -139,43 +139,6 @@ export function SettingsPage() {
 }
 
 type SectionProps = { draft: Draft; set: (p: Partial<Settings>) => void };
-
-/** Local mode: link this vault to an account. Account mode: who is signed in. */
-function AccountSection() {
-  const { mode, startAccountFlow, toast } = useVault();
-  const [email, setEmail] = useState("");
-  const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (mode === "account") api.account.status().then((s) => setEmail(s.email ?? "")).catch(() => {});
-  }, [mode]);
-  const start = async (flow: "signup" | "signin") => {
-    setBusy(true);
-    try {
-      await startAccountFlow(flow);
-    } catch (e) {
-      toast(errorMessage(e), "error");
-      setBusy(false);
-    }
-  };
-  if (mode === "account")
-    return (
-      <Row label={t("settings.account.signedIn")}>
-        <span className="text-sm font-medium text-fg">{email}</span>
-      </Row>
-    );
-  return (
-    <Row label={t("settings.account.link")} description={t("settings.account.linkDesc")}>
-      <div className="flex flex-wrap gap-2">
-        <Button variant="primary" icon={UserPlus} onClick={() => start("signup")} disabled={busy || isDemo}>
-          {t("settings.account.linkNew")}
-        </Button>
-        <Button icon={LogIn} onClick={() => start("signin")} disabled={busy || isDemo}>
-          {t("settings.account.linkExisting")}
-        </Button>
-      </div>
-    </Row>
-  );
-}
 
 function GeneralSection({ draft: { settings: s }, set }: SectionProps) {
   const sample = todayKey();
@@ -289,7 +252,10 @@ function NotificationsSection({ draft: { settings: s }, set }: SectionProps) {
   );
 }
 
-function SecuritySection({ draft: { settings: s }, set }: SectionProps) {
+function SecuritySection({ draft: { settings: s }, set, toAccount }: SectionProps & { toAccount: () => void }) {
+  const { mode } = useVault();
+  // Account mode: the master password and the deletion are the account's (Settings -> Account).
+  const account = mode === "account";
   const [pwModal, setPwModal] = useState(false);
   const [deleteModal, setDeleteModal] = useState(false);
   return (
@@ -309,13 +275,13 @@ function SecuritySection({ draft: { settings: s }, set }: SectionProps) {
         />
       </Row>
       <Row label={t("settings.security.master")} description={t("settings.security.masterDesc")}>
-        <Button icon={KeyRound} onClick={() => setPwModal(true)}>
+        <Button icon={KeyRound} onClick={() => (account ? toAccount() : setPwModal(true))}>
           {t("settings.security.change")}
         </Button>
       </Row>
-      <Row label={t("settings.security.deleteAccount")} description={t("settings.security.deleteAccountDesc")}>
-        <Button variant="danger" icon={UserX} onClick={() => setDeleteModal(true)}>
-          {t("settings.security.deleteButton")}
+      <Row label={t("settings.security.deleteAccount")} description={account ? t("settings.account.delete.desc") : t("settings.security.deleteAccountDesc")}>
+        <Button variant="danger" icon={UserX} onClick={() => (account ? toAccount() : setDeleteModal(true))}>
+          {account ? t("settings.account.delete.button") : t("settings.security.deleteButton")}
         </Button>
       </Row>
       <HelloRow />
@@ -429,6 +395,7 @@ function DesktopSection({ draft: { settings: s }, set }: SectionProps) {
   return (
     <>
       <UpdateRow />
+      <CoffeeRow />
       <Row label={t("settings.desktop.autoUpdate")} description={t("settings.desktop.autoUpdateDesc")}>
         <Switch checked={s.autoUpdate} onCheckedChange={(autoUpdate) => set({ autoUpdate })} />
       </Row>
@@ -650,7 +617,7 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
     try {
       // Account mode exports the cache file: write pending edits into it first.
       if (mode === "account") await saveNow();
-      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep, mode === "account" ? { data, days: s.autoBackupDays } : undefined);
+      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep, mode === "account" ? { data } : undefined);
       update((d) => ({ ...d, lastAutoBackup: at }));
       toast(t("settings.backup.autoDone"), "success");
     } catch (e) {
