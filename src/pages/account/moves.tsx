@@ -4,7 +4,7 @@ import { Button, Field, SecretInput } from "@/components/kit";
 import { api, errorMessage } from "@/lib/api";
 import { migrate } from "@/lib/defaults";
 import { finishMove, joinLocalVault, type ImportMarker, legacyAttachmentIds, prepareLocalVault, pullAccount, type MoveDeps, type MoveResult, type PreparedVault } from "@/lib/account/link";
-import { applyRemovals, sync as runEngine, type CacheState, type Transport } from "@/lib/sync/engine";
+import { applyRemovals, hasUnsynced, sync as runEngine, type CacheState, type Transport } from "@/lib/sync/engine";
 import { normalizeIds } from "@/lib/sync/records";
 import { createTransport } from "@/lib/sync/transport";
 import type { VaultData } from "@/lib/types";
@@ -229,7 +229,8 @@ export function AfterSignIn({
       const marker = await importMarker(prepared);
       // A cache this device already had for the account (kept by sign-in or recovery) is in
       // use too: a failed import writes it back instead of forgetting the account.
-      const keep = !!keepAccount || pulled.original.cursor > 0 || Object.keys(pulled.original.synced).length > 0;
+      const o = pulled.original;
+      const keep = !!keepAccount || o.cursor > 0 || Object.keys(o.synced).length > 0 || o.pendingUploads.length > 0 || hasUnsynced(o, o.data);
       const result = await joinLocalVault(prepared, pulled.state, pulled.data, moveDeps(undefined, keep), { keepAccount: keep, marker, original: pulled.original });
       setStage({ kind: "outcome", prepared, result, keep });
     } catch (e) {
