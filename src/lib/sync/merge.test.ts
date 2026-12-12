@@ -102,3 +102,51 @@ describe("resolve", () => {
     expect(resolve("item", edit("{a"), edit("{b")).winner).toBe("server");
   });
 });
+
+describe("resolve: attachment union (D12)", () => {
+  const att = (id: string) => ({ id, name: `${id}.pdf`, size: 1, addedAt: "2026-01-01T00:00:00.000Z", fileKey: "AAAA" });
+  const item = (updatedAt: string, attachments: unknown[], notes = "") => canonicalJson({ type: "note", id: "i1", notes, attachments, updatedAt });
+
+  it("keeps the loser's attachments the winner lacks, after the winner's, flagged changed", () => {
+    const local = item("2026-01-01T00:00:00.000Z", [att("a"), att("p")], "mine");
+    const server = item("2026-02-01T00:00:00.000Z", [att("b"), att("a")], "theirs");
+    const r = resolve("item", edit(local), edit(server));
+    expect(r.winner).toBe("server");
+    expect(r.changed).toBe(true);
+    const v = JSON.parse(r.plain!);
+    expect(v.notes).toBe("theirs");
+    expect(v.attachments.map((a: { id: string }) => a.id)).toEqual(["b", "a", "p"]);
+    expect(r.plain).toBe(canonicalJson(v));
+  });
+
+  it("both directions converge, and re-resolving is idempotent", () => {
+    const x = item("2026-01-01T00:00:00.000Z", [att("p")], "x");
+    const y = item("2026-02-01T00:00:00.000Z", [att("q")], "y");
+    const one = resolve("item", edit(x), edit(y)).plain!;
+    const two = resolve("item", edit(y), edit(x)).plain!;
+    expect(one).toBe(two);
+    // The merged version against either original stays the merged version.
+    expect(resolve("item", edit(one), edit(y)).plain).toBe(one);
+    const again = resolve("item", edit(y), edit(one));
+    expect(again).toEqual({ winner: "server", plain: one, changed: false });
+    expect(resolve("item", edit(x), edit(one)).plain).toBe(one);
+  });
+
+  it("no change when the winner already has every attachment; other kinds untouched", () => {
+    const x = item("2026-01-01T00:00:00.000Z", [att("a")]);
+    const y = item("2026-02-01T00:00:00.000Z", [att("a"), att("b")]);
+    expect(resolve("item", edit(x), edit(y))).toEqual({ winner: "server", plain: y, changed: false });
+    const f1 = canonicalJson({ id: "f", attachments: [att("z")], updatedAt: "2026-01-01T00:00:00.000Z" });
+    const f2 = canonicalJson({ id: "f", updatedAt: "2026-02-01T00:00:00.000Z" });
+    expect(resolve("folder", edit(f1), edit(f2)).plain).toBe(f2);
+  });
+
+  it("combines with the password-history append", () => {
+    const local = canonicalJson({ type: "login", id: "i1", password: "old", passwordHistory: [], attachments: [att("p")], updatedAt: "2026-01-01T00:00:00.000Z" });
+    const server = canonicalJson({ type: "login", id: "i1", password: "new", passwordHistory: [], attachments: [], updatedAt: "2026-02-01T00:00:00.000Z" });
+    const v = JSON.parse(resolve("item", edit(local), edit(server)).plain!);
+    expect(v.password).toBe("new");
+    expect(v.passwordHistory).toHaveLength(1);
+    expect(v.attachments.map((a: { id: string }) => a.id)).toEqual(["p"]);
+  });
+});

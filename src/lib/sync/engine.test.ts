@@ -618,6 +618,50 @@ describe("sync: attachments", () => {
   });
 });
 
+describe("sync: conflict keeps attachments (D12)", () => {
+  it("an attachment added offline survives a losing conflict: kept, uploaded, referenced on both", async () => {
+    const server = new FakeServer();
+    const x = note("x");
+    const a = new Device(server, { ...emptyVault(), items: [x] });
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+
+    const att = attachment();
+    a.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, attachments: [att], updatedAt: at(10) })));
+    a.state = { ...a.state, pendingUploads: [att.id] };
+    b.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, notes: "from-b", updatedAt: at(20) })));
+    await b.sync();
+    const r = await a.sync();
+    expect(r.error).toBeUndefined();
+    await b.sync();
+
+    expect(a.t.localRemoved).not.toContain(att.id);
+    expect(server.attachments.has(att.id)).toBe(true);
+    expect(a.state.pendingUploads).toEqual([]);
+    for (const dev of [a, b]) {
+      const i = dev.item(x.id)!;
+      expect(i.notes).toBe("from-b");
+      expect(i.attachments.map((t) => t.id)).toEqual([att.id]);
+      expect(hasUnsynced(dev.state, dev.data)).toBe(false);
+    }
+  });
+
+  it("never deletes the local copy of a pending upload a conflict dropped (unparseable server copy)", async () => {
+    const server = new FakeServer();
+    const x = note("x");
+    const a = new Device(server, { ...emptyVault(), items: [x] });
+    await a.sync();
+    const att = attachment();
+    a.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, attachments: [att], updatedAt: at(10) })));
+    a.state = { ...a.state, pendingUploads: [att.id] };
+    // Another device's edit the merge cannot union (not an object with attachments): it wins outright.
+    server.write({ kind: "item", id: x.id, plain: JSON.stringify({ ...x, attachments: "broken", notes: "other", updatedAt: at(20) }) });
+    await a.sync();
+    expect(a.t.localRemoved).not.toContain(att.id);
+  });
+});
+
 describe("rebase", () => {
   it("resolves an edit made during the run against the remote change the run brought in", async () => {
     const server = new FakeServer();

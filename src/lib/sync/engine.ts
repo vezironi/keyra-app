@@ -308,10 +308,21 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     else cur.set(key, { kind, id, plain });
   };
 
-  const noteDropped = (kind: RecordKind, before: string | null, after: string | null) => {
+  /**
+   * Pending uploads a conflict resolution left unreferenced. Only a user removal may delete
+   * the local copy of a pending upload (the only copy): these are dropped from
+   * `pendingUploads` but their file is kept (D12; the merge's attachment union makes this
+   * rare: only when a side's `attachments` is not an array).
+   */
+  const conflictKept = new Set<string>();
+  const noteDropped = (kind: RecordKind, before: string | null, after: string | null, conflict = false) => {
     if (kind !== "item") return;
     const keep = new Set(attachmentIds(after));
-    for (const a of attachmentIds(before)) if (!keep.has(a)) dropped.add(a);
+    for (const a of attachmentIds(before)) {
+      if (keep.has(a)) continue;
+      if (conflict && pending.has(a)) conflictKept.add(a);
+      else dropped.add(a);
+    }
   };
   /** Ids referenced by any local item (live or trash), plus pending uploads. */
   const referencedIds = () => {
@@ -343,7 +354,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     const res = resolve(kind, lp === null ? { deleted: true } : { deleted: false, plain: lp }, server);
     setSynced(key, revision, sp);
     setLocal(key, kind, id, res.plain ?? null);
-    noteDropped(kind, lp, res.plain ?? null);
+    noteDropped(kind, lp, res.plain ?? null, true);
     // First contact (no synced entry, e.g. a joining device) is a merge, not a conflict.
     return e && lp !== sp ? "conflict" : "pulled";
   };
@@ -441,7 +452,7 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     for (const id of [...pending]) {
       if (!referenced.has(id)) {
         pending.delete(id);
-        droppedPending.add(id);
+        if (!conflictKept.has(id)) droppedPending.add(id);
         continue;
       }
       try {
