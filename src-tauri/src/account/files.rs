@@ -303,6 +303,30 @@ fn convert_one(legacy_dir: &Path, dir: &Path, local_key: &[u8; 32], legacy: &str
     Ok(ConvertedAttachment { legacy_id: legacy.to_string(), id, file_key: encode_key(&key) })
 }
 
+/// A stored attachment file (`account_attachment_local_ids`).
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFile {
+    pub(crate) id: String,
+    /// Last modification, ms since the epoch (`None` if the OS can't tell).
+    pub(crate) modified_ms: Option<u64>,
+}
+
+/// The `<uuid>.bin` files in `dir` (regular files only; temp files and anything else skipped).
+pub(crate) fn local_files(dir: &Path) -> Vec<LocalFile> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".bin").filter(|id| crypto::is_uuid(id))?;
+            let meta = fs::symlink_metadata(e.path()).ok().filter(|m| m.is_file())?;
+            let modified_ms = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
+            Some(LocalFile { id: id.to_string(), modified_ms })
+        })
+        .collect()
+}
+
 fn remove_local(dir: &Path, id: &str) -> Result<(), String> {
     match fs::remove_file(file_in(dir, id)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("delete_failed:{e}")),
@@ -616,6 +640,13 @@ pub async fn account_attachment_remove(
     Ok(())
 }
 
+/// The attachment files stored on this device, for the stale-copy cleanup after the first
+/// sync of a session (the frontend decides; removal goes through `account_attachment_remove`).
+#[tauri::command]
+pub fn account_attachment_local_ids(app: AppHandle, state: State<'_, VaultState>) -> Result<Vec<LocalFile>, String> {
+    Ok(local_files(&account_dir(&app, &state)?))
+}
+
 /// `GET /v1/attachments`: the account's attachments on the server.
 #[tauri::command]
 pub async fn account_attachment_list(app: AppHandle, state: State<'_, VaultState>, net: State<'_, AccountNet>) -> Result<Vec<RemoteAttachment>, String> {
@@ -688,6 +719,21 @@ mod tests {
 
     fn seen(mock: &Mock) -> Vec<Seen> {
         mock.seen.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn local_ids_list_only_stored_attachments() {
+        let dir = temp("local-ids");
+        fs::write(dir.join(format!("{ID}.bin")), b"x").unwrap();
+        fs::write(dir.join(format!("{ID2}.bin.tmp")), b"x").unwrap();
+        fs::write(dir.join("not-a-uuid.bin"), b"x").unwrap();
+        fs::write(dir.join(format!("{ID2}.txt")), b"x").unwrap();
+        fs::create_dir_all(dir.join(format!("{ID2}.bin"))).unwrap();
+        let got = local_files(&dir);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, ID);
+        assert!(got[0].modified_ms.is_some());
+        assert!(local_files(&dir.join("missing")).is_empty());
     }
 
     #[test]
