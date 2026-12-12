@@ -6,7 +6,7 @@ import { join, normalizeIds, split } from "../sync/records";
 import { sync as runEngine, type CacheState } from "../sync/engine";
 import { freshCache, parseCache } from "../sync/cache";
 import { FakeServer, fakeTransport, fromB64 } from "../sync/fakeServer";
-import { classify, importIntoAccount, joinLocalVault, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type LinkResult, type MoveDeps, type MoveResult } from "./link";
+import { classify, finishLink, importIntoAccount, joinLocalVault, legacyAttachmentIds, linkLocalVault, prepareLocalVault, rewriteAttachments, type MoveDeps, type MoveResult, type PreparedVault } from "./link";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const LEGACY_A = "0123456789abcdef0123456789abcdef";
@@ -147,6 +147,12 @@ describe("importIntoAccount", () => {
     expect(out.categories).toEqual(["Music", "video", "Gaming"]);
   });
 
+  it("does not carry device-local top-level flags such as `test` into the account", () => {
+    const out = importIntoAccount({ ...localVault(), test: true }, remoteVault());
+    expect(out.test).toBeUndefined();
+    expect("test" in out).toBe(false);
+  });
+
   it("leaves the remote records untouched", () => {
     const remote = remoteVault();
     const out = importIntoAccount(localVault(), remote);
@@ -246,24 +252,36 @@ function fakeDeps(server: FakeServer, opts: { failUpload?: Set<string> } = {}) {
 
 const kit: RecoveryKitResult = { recoveryCode: "AAAA-BBBB", localSaved: true };
 
-/** A link result past sign-up. */
-function moved(res: LinkResult): MoveResult & { kit: RecoveryKitResult } {
-  if (res.outcome === "notSaved") throw new Error("not saved");
-  return res;
+/** Sign-up, then (after the kit was shown) the move. */
+async function linkAndFinish(p: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>, deps: MoveDeps): Promise<MoveResult & { kit: RecoveryKitResult }> {
+  const started = await linkLocalVault(p, signup);
+  return { ...(await finishLink(p, started.state, deps)), kit: started.kit };
 }
 
 describe("linkLocalVault", () => {
   const prepared = async (v = localVault()) =>
     prepareLocalVault(v, async (ids) => ({ converted: ids.map((legacyId, i) => ({ legacyId, id: [NEW_A, NEW_B][i], fileKey: `K${i}` })), skipped: [] }));
 
-  it("signs up with the vault as the cache, syncs everything, then retires the local vault", async () => {
+  it("returns the kit right after sign-up, before any sync or upload", async () => {
+    const server = new FakeServer();
+    const p = await prepared();
+    let cache = "";
+    const started = await linkLocalVault(p, async (c) => ((cache = c), kit));
+    expect(started.kit).toBe(kit);
+    expect(server.pushLog).toHaveLength(0);
+    expect(server.attachments.size).toBe(0);
+    // The state the move continues from is the cache sign-up wrote.
+    expect(started.state.data).toEqual(p.data);
+    expect(parseCache(cache).data).toEqual(p.data);
+    expect(parseCache(cache).pendingUploads.sort()).toEqual([NEW_A, NEW_B].sort());
+    expect(started.state.pendingUploads.sort()).toEqual([NEW_A, NEW_B].sort());
+  });
+
+  it("then syncs everything and retires the local vault", async () => {
     const server = new FakeServer();
     const f = fakeDeps(server);
     const p = await prepared();
-    let cache = "";
-    const res = moved(await linkLocalVault(p, async (c) => ((cache = c), kit), f.deps));
-    expect(parseCache(cache).data).toEqual(p.data);
-    expect(parseCache(cache).pendingUploads.sort()).toEqual([NEW_A, NEW_B].sort());
+    const res = await linkAndFinish(p, async () => kit, f.deps);
     expect(res.outcome).toBe("done");
     expect(res.kit).toBe(kit);
     expect(f.retired!.sort()).toEqual([LEGACY_A, LEGACY_B].sort());
@@ -281,7 +299,7 @@ describe("linkLocalVault", () => {
     const server = new FakeServer();
     const f = fakeDeps(server);
     const p = await prepareLocalVault(localVault(), async () => ({ converted: [{ legacyId: LEGACY_A, id: NEW_A, fileKey: "K" }], skipped: [{ legacyId: LEGACY_B, reason: "attachment_corrupt" }] }));
-    const res = moved(await linkLocalVault(p, async () => kit, f.deps));
+    const res = await linkAndFinish(p, async () => kit, f.deps);
     expect(res.outcome).toBe("done");
     expect(res.keptLocal).toBe(true);
     expect(f.retired).toBeNull();
@@ -290,11 +308,8 @@ describe("linkLocalVault", () => {
   it("rolls back to the local vault when nothing reached the server", async () => {
     const server = new FakeServer();
     const f = fakeDeps(server);
-    f.deps.sync = async (s, d) => {
-      const r = await runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
-      return r;
-    };
-    const res = moved(await linkLocalVault(await prepared(), async () => kit, f.deps));
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), push: async () => Promise.reject("offline") });
+    const res = await linkAndFinish(await prepared(), async () => kit, f.deps);
     expect(res.outcome).toBe("failed");
     expect(res.error).toBe("offline");
     expect(f.forgotten).toBe(true);
@@ -304,38 +319,41 @@ describe("linkLocalVault", () => {
   it("keeps both when the sync only partly succeeded", async () => {
     const server = new FakeServer();
     const f = fakeDeps(server, { failUpload: new Set([NEW_A]) });
-    const res = moved(await linkLocalVault(await prepared(), async () => kit, f.deps));
+    const res = await linkAndFinish(await prepared(), async () => kit, f.deps);
     expect(res.outcome).toBe("partial");
     expect(f.forgotten).toBe(false);
     expect(f.retired).toBeNull();
     expect(res.state.pendingUploads).toContain(NEW_A);
   });
 
-  it("stops after sign-up when the account file could not be written", async () => {
-    const f = fakeDeps(new FakeServer());
-    const sync = vi.spyOn(f.deps, "sync");
-    const res = await linkLocalVault(await prepared(), async () => ({ ...kit, localSaved: false }), f.deps);
-    expect(res.outcome).toBe("notSaved");
-    expect(sync).not.toHaveBeenCalled();
-    expect(f.forgotten).toBe(false);
+  it("returns the kit untouched when the account file could not be written", async () => {
+    const res = await linkLocalVault(await prepared(), async () => ({ ...kit, localSaved: false }));
+    expect(res.kit.localSaved).toBe(false);
   });
 
-  it("still returns the kit when persisting after sign-up throws", async () => {
-    const f = fakeDeps(new FakeServer());
+  it("a move that throws is partial with pushed set, so no retry can forget the account", async () => {
+    const server = new FakeServer();
+    const f = fakeDeps(server);
+    const p = await prepared();
+    const started = await linkLocalVault(p, async () => kit);
+    const save = f.deps.save;
     f.deps.save = async () => Promise.reject("write_failed:disk full");
-    const res = await linkLocalVault(await prepared(), async () => kit, f.deps);
-    expect(res.kit).toBe(kit);
+    const res = await finishLink(p, started.state, f.deps);
     expect(res.outcome).toBe("partial");
-    expect(moved(res).error).toBe("write_failed:disk full");
+    expect(res.error).toBe("write_failed:disk full");
+    expect(res.pushed).toBe(true);
     expect(f.retired).toBeNull();
+    expect(f.forgotten).toBe(false);
+    // A retry that reaches nothing stays partial: the account may hold data.
+    f.deps.save = save;
+    f.deps.sync = (s, d) => runEngine(s, d, { ...fakeTransport(server), pull: async () => Promise.reject("offline") });
+    const again = await finishLink(p, res.state, f.deps, res.pushed);
+    expect(again.outcome).toBe("partial");
     expect(f.forgotten).toBe(false);
   });
 
   it("leaves everything as it was when sign-up fails", async () => {
-    const f = fakeDeps(new FakeServer());
-    await expect(linkLocalVault(await prepared(), async () => Promise.reject("api:invalid_code"), f.deps)).rejects.toBe("api:invalid_code");
-    expect(f.forgotten).toBe(false);
-    expect(f.retired).toBeNull();
+    await expect(linkLocalVault(await prepared(), async () => Promise.reject("api:invalid_code"))).rejects.toBe("api:invalid_code");
   });
 });
 

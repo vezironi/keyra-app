@@ -137,8 +137,10 @@ export function importIntoAccount(local: VaultData, remote: VaultData): VaultDat
   }
 
   const synced = Object.fromEntries(SYNCED_SETTINGS.map((k) => [k, remote.settings[k]]));
+  // Device-local top-level flags (`test`: the sample-data vault) stay with the local vault.
+  const { test: _test, ...base } = local;
   return {
-    ...local,
+    ...base,
     items: [...remote.items, ...local.items.map(item)],
     trash: [...remote.trash, ...local.trash.map(item)],
     folders: [...remote.folders, ...folders],
@@ -224,24 +226,35 @@ export async function finishMove(prepared: PreparedVault, state: CacheState, dat
   }
 }
 
-export type LinkResult = (MoveResult & { kit: RecoveryKitResult }) | { outcome: "notSaved"; kit: RecoveryKitResult };
+export interface LinkStart {
+  /** Show it before anything else; with `localSaved: false` the session is still the local one (sign in next). */
+  kit: RecoveryKitResult;
+  /** The cache sign-up wrote: the state `finishLink` continues from. */
+  state: CacheState;
+}
 
 /**
- * Links a local vault to a new account: `signup(cache)` (= `account_signup_finish` with the
- * prepared vault as the cache) then `finishMove`. A rejected sign-up changes nothing; once
- * it succeeded this never rejects (the kit is always returned). When
- * the server took the account but this device's file could not be written, the session is
- * still the local one: show the kit, then sign in (join).
+ * Links a local vault to a new account, step 1: `signup(cache)` (= `account_signup_finish`
+ * with the prepared vault as the cache, converted attachments pending). Returns the kit right
+ * away, before any sync or upload, so the one-time code is shown even if the move is then
+ * interrupted. A rejected sign-up changes nothing.
  */
-export async function linkLocalVault(prepared: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>, deps: MoveDeps): Promise<LinkResult> {
+export async function linkLocalVault(prepared: PreparedVault, signup: (cache: string) => Promise<RecoveryKitResult>): Promise<LinkStart> {
   const state: CacheState = { ...freshCache(prepared.data), pendingUploads: [...prepared.uploadIds] };
   const kit = await signup(serializeCache(state, prepared.data));
-  if (!kit.localSaved) return { outcome: "notSaved", kit };
+  return { kit, state };
+}
+
+/**
+ * Step 2, after the kit was shown: `finishMove`. Never rejects: an exception is a `partial`
+ * result with `pushed` set, because the account may already hold data and a retry must never
+ * roll it back with `account_forget`.
+ */
+export async function finishLink(prepared: PreparedVault, state: CacheState, deps: MoveDeps, pushedBefore = false): Promise<MoveResult> {
   try {
-    return { ...(await finishMove(prepared, state, prepared.data, deps)), kit };
+    return await finishMove(prepared, state, state.data, deps, pushedBefore);
   } catch (e) {
-    // The account exists now, so the kit must reach the user: report a retryable move.
-    return { outcome: "partial", state, data: prepared.data, error: typeof e === "string" ? e : "unknown", pushed: false, kit };
+    return { outcome: "partial", state, data: state.data, error: typeof e === "string" ? e : "unknown", pushed: true };
   }
 }
 

@@ -169,7 +169,7 @@ export function VaultPage() {
 
   const purgeItems = (list: TrashedItem[]) => {
     const ids = new Set(list.map((i) => i.id));
-    update((d) => purge(d, ids));
+    update((d) => purge(d, ids, mode));
     if (selectedId && ids.has(selectedId)) setSelectedId(null);
     toast(t("vault.deleted"));
   };

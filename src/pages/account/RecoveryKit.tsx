@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { clear, writeText } from "@tauri-apps/plugin-clipboard-manager";
+import { clear, readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { Copy, FileDown, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/kit";
@@ -27,9 +27,16 @@ export function RecoveryKit({ email, code, replaced, onContinue }: { email: stri
       if (isTauri) await writeText(code);
       else await navigator.clipboard.writeText(code);
       toast.success(t("onboard.kit.copied"));
-      window.setTimeout(() => {
-        if (isTauri) clear().catch(() => {});
-        else navigator.clipboard.writeText("").catch(() => {});
+      // Cleared only if it still holds the code: something copied since then is left alone.
+      window.setTimeout(async () => {
+        try {
+          const now = isTauri ? await readText() : await navigator.clipboard.readText();
+          if (now !== code) return;
+          if (isTauri) await clear();
+          else await navigator.clipboard.writeText("");
+        } catch {
+          /* unreadable clipboard: leave it */
+        }
       }, CLEAR_MS);
     } catch (e) {
       toast.error(errorMessage(e));

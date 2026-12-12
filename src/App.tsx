@@ -400,9 +400,9 @@ function Shell({
   useEffect(() => {
     update((d) => {
       const ids = expiredTrash(d);
-      return ids.size ? purge(d, ids) : d;
+      return ids.size ? purge(d, ids, mode) : d;
     });
-  }, [update]);
+  }, [update, mode]);
 
   // Exchange rates, if the user opted in.
   const ratesUpdatedAt = useRef(data.ratesUpdatedAt);

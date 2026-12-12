@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Field } from "@/components/kit";
 import { api, DEFAULT_SERVER, type RecoveryKitResult } from "@/lib/api";
 import { emptyVault } from "@/lib/defaults";
-import { linkLocalVault, prepareLocalVault, type LinkResult, type PreparedVault } from "@/lib/account/link";
+import { finishLink, linkLocalVault, prepareLocalVault, type MoveResult, type PreparedVault } from "@/lib/account/link";
 import { freshCache, serializeCache } from "@/lib/sync/cache";
 import type { CacheState } from "@/lib/sync/engine";
 import type { VaultData } from "@/lib/types";
@@ -28,8 +28,9 @@ type Step =
   | { kind: "converting" }
   | { kind: "skipped"; prepared: PreparedVault }
   | { kind: "working" }
-  | { kind: "kit"; kit: RecoveryKitResult; link?: LinkResult; state?: CacheState }
-  | { kind: "outcome"; prepared: PreparedVault; link: Extract<LinkResult, { state: CacheState }> };
+  /** `prepared`: a link, whose move runs after the kit (behind its continue button). */
+  | { kind: "kit"; kit: RecoveryKitResult; state: CacheState; prepared?: PreparedVault }
+  | { kind: "outcome"; prepared: PreparedVault; result: MoveResult };
 
 /**
  * email -> mailed code + master password -> recovery kit. With `local`, the vault is linked:
@@ -89,19 +90,20 @@ export function SignUpFlow({ local, onCancel, onDone, onRolledBack, onSignIn }: 
       }
       if (p.skipped.length && !skippedOk) return setStep({ kind: "skipped", prepared: p });
       setStep({ kind: "working" });
-      const link = await linkLocalVault(p, signup, moveDeps());
-      setStep({ kind: "kit", kit: link.kit, link });
+      // The kit comes back right after sign-up; the sync and uploads run after it was shown.
+      const { kit, state } = await linkLocalVault(p, signup);
+      setStep({ kind: "kit", kit, state, prepared: p });
     } catch (e) {
       setError(e);
       setStep({ kind: "details" });
     }
   };
 
-  const afterKit = (s: Extract<Step, { kind: "kit" }>) => {
+  const afterKit = async (s: Extract<Step, { kind: "kit" }>) => {
     if (!s.kit.localSaved) return onSignIn(t("onboard.notSaved"), email, server);
-    if (!s.link) return onDone(s.state ?? freshCache());
-    if (s.link.outcome === "notSaved") return onSignIn(t("onboard.notSaved"), email, server);
-    setStep({ kind: "outcome", prepared: prepared!, link: s.link });
+    if (!s.prepared) return onDone(s.state);
+    setStep({ kind: "working" });
+    setStep({ kind: "outcome", prepared: s.prepared, result: await finishLink(s.prepared, s.state, moveDeps()) });
   };
 
   switch (step.kind) {
@@ -112,9 +114,9 @@ export function SignUpFlow({ local, onCancel, onDone, onRolledBack, onSignIn }: 
     case "skipped":
       return <SkippedList prepared={step.prepared} onBack={() => setStep({ kind: "details" })} onContinue={() => create(true)} />;
     case "kit":
-      return <RecoveryKit email={email.trim().toLowerCase()} code={step.kit.recoveryCode} onContinue={() => afterKit(step)} />;
+      return <RecoveryKit email={email.trim().toLowerCase()} code={step.kit.recoveryCode} onContinue={() => void afterKit(step)} />;
     case "outcome":
-      return <MoveOutcomeView prepared={step.prepared} result={step.link} onDone={onDone} onRolledBack={onRolledBack} />;
+      return <MoveOutcomeView prepared={step.prepared} result={step.result} onDone={onDone} onRolledBack={onRolledBack} />;
     case "details":
       return (
         <FlowCard title={t("onboard.signUp.title")} description={t("onboard.codeSent", { email: email.trim() })} onBack={busy ? undefined : () => setStep({ kind: "email" })} onSubmit={() => create()}>

@@ -20,10 +20,14 @@ export function restore(d: VaultData, id: string): VaultData {
   return { ...d, trash: d.trash.filter((i) => i.id !== id), items: [...d.items, { ...item, folderId, collectionIds } as VaultItem] };
 }
 
-/** Deletes trashed items for good, along with their attachment files and subscription links. */
-export function purge(d: VaultData, ids: Set<string>): VaultData {
+/**
+ * Deletes trashed items for good, along with their subscription links and, in local mode,
+ * their attachment files. In account mode the sync engine removes the attachments (server
+ * and local copies) once the deletion is pushed.
+ */
+export function purge(d: VaultData, ids: Set<string>, mode: "local" | "account" = "local"): VaultData {
   if (!ids.size) return d;
-  for (const item of d.trash) if (ids.has(item.id)) for (const a of item.attachments) api.attachmentDelete(a.id).catch(() => {});
+  if (mode === "local") for (const item of d.trash) if (ids.has(item.id)) for (const a of item.attachments) api.attachmentDelete(a.id).catch(() => {});
   return {
     ...d,
     trash: d.trash.filter((i) => !ids.has(i.id)),

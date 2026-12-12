@@ -497,11 +497,26 @@ fn keep_aside(dir: &Path, stamp: u64) -> Result<PathBuf, String> {
     Ok(target)
 }
 
-/// Writes PDF bytes to a path the user picked in the save dialog (the recovery kit).
+/// Writes PDF bytes to a path the user picked in the save dialog (the recovery kit). Only a
+/// `.pdf` path, never through a symlink, and an existing file is replaced only if it is a
+/// PDF itself (so a renamed vault or any other file can't be clobbered).
 fn write_pdf(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let refuse = || Err("write_failed:not a pdf".to_string());
     let is_pdf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     if !is_pdf || !bytes.starts_with(b"%PDF-") || bytes.len() > 10 * 1024 * 1024 {
-        return Err("write_failed:not a pdf".into());
+        return refuse();
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return refuse(),
+        Ok(_) => {
+            let mut head = [0u8; 5];
+            let read = fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut head));
+            if read.is_err() || &head != b"%PDF-" {
+                return refuse();
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("write_failed:{e}")),
     }
     fs::write(path, bytes).map_err(|e| format!("write_failed:{e}"))
 }
@@ -728,6 +743,51 @@ mod tests {
         assert_eq!(fs::read(&ok).unwrap(), b"%PDF-1.3 x");
         assert_eq!(write_pdf(&dir.join("kit.exe"), b"%PDF-1.3").err().as_deref(), Some("write_failed:not a pdf"));
         assert_eq!(write_pdf(&dir.join("kit.pdf"), b"MZ").err().as_deref(), Some("write_failed:not a pdf"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_replaces_only_an_existing_pdf() {
+        let dir = temp_dir("pdf-over");
+        let old = dir.join("old.pdf");
+        fs::write(&old, b"%PDF-1.4 old").unwrap();
+        write_pdf(&old, b"%PDF-1.3 new").unwrap();
+        assert_eq!(fs::read(&old).unwrap(), b"%PDF-1.3 new");
+        // A file named .pdf that is not a PDF (e.g. a vault renamed) is never overwritten.
+        let other = dir.join("vault.pdf");
+        fs::write(&other, b"{\"version\":1}").unwrap();
+        assert_eq!(write_pdf(&other, b"%PDF-1.3 new").err().as_deref(), Some("write_failed:not a pdf"));
+        assert_eq!(fs::read(&other).unwrap(), b"{\"version\":1}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdf_refuses_a_symlink_target() {
+        let dir = temp_dir("pdf-link");
+        let target = dir.join("target.pdf");
+        fs::write(&target, b"%PDF-1.4 target").unwrap();
+        let link = dir.join("link.pdf");
+        // Creating symlinks needs developer mode or admin rights on Windows: skip if not allowed.
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        assert_eq!(write_pdf(&link, b"%PDF-1.3 new").err().as_deref(), Some("write_failed:not a pdf"));
+        assert_eq!(fs::read(&target).unwrap(), b"%PDF-1.4 target");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pdf_refuses_a_symlink_target() {
+        let dir = temp_dir("pdf-link");
+        let target = dir.join("target.pdf");
+        fs::write(&target, b"%PDF-1.4 target").unwrap();
+        let link = dir.join("link.pdf");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(write_pdf(&link, b"%PDF-1.3 new").err().as_deref(), Some("write_failed:not a pdf"));
+        assert_eq!(fs::read(&target).unwrap(), b"%PDF-1.4 target");
         let _ = fs::remove_dir_all(&dir);
     }
 
