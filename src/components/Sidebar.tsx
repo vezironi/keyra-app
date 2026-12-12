@@ -18,7 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { Folder as FolderT, Page, VaultData, VaultFilter } from "../lib/types";
-import { cn, initials, relativeSince, uid } from "../lib/format";
+import { cn, initials, nowIso, relativeSince, uid } from "../lib/format";
 import { analyze } from "../lib/security";
 import { useVault } from "../lib/store";
 import { ITEM_TYPES, TYPE_COLOR, TYPE_ICON } from "./visuals";
@@ -164,11 +164,11 @@ function GroupSection({ kind }: { kind: GroupKey }) {
 
   const add = (name: string | null) => {
     setAdding(false);
-    if (name) update((d) => ({ ...d, [kind]: [...d[kind], { id: uid(), name }] }));
+    if (name) update((d) => ({ ...d, [kind]: [...d[kind], { id: uid(), name, updatedAt: nowIso() }] }));
   };
   const rename = (id: string, name: string | null) => {
     setRenaming(null);
-    if (name) update((d) => ({ ...d, [kind]: d[kind].map((g) => (g.id === id ? { ...g, name } : g)) }));
+    if (name) update((d) => ({ ...d, [kind]: d[kind].map((g) => (g.id === id ? { ...g, name, updatedAt: nowIso() } : g)) }));
   };
   const remove = (id: string) => {
     update(

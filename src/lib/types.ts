@@ -16,6 +16,8 @@ export interface Attachment {
   name: string;
   size: number;
   addedAt: string;
+  /** Base64 32-byte file key of an account-format attachment; legacy attachments have none. */
+  fileKey?: string;
 }
 
 interface BaseItem {
@@ -95,6 +97,8 @@ export type TrashedItem = VaultItem & { deletedAt: string };
 export interface Folder {
   id: string;
   name: string;
+  /** Last rename (ISO); sync conflict rule compares it. Filled by migrate for older vaults. */
+  updatedAt?: string;
 }
 
 export type Collection = Folder;

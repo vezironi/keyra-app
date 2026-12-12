@@ -8,6 +8,7 @@
     "build": "tsc && vite build",
     "build:demo": "tsc && vite build --mode demo --base /demo/ --outDir ../keyra-web/public/demo --emptyOutDir",
     "preview": "vite preview",
+    "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -49,6 +50,7 @@
     "@vitejs/plugin-react": "^6.0.2",
     "tailwindcss": "^4.3.3",
     "typescript": "~6.0.3",
-    "vite": "^8.0.16"
+    "vite": "^8.0.16",
+    "vitest": "^5.1.2"
   }
 }
