@@ -760,6 +760,7 @@ export const en: Dictionary = {
       signOut: "Sign out",
       title: "Couldn't read your account data",
     },
+    downloading: "Downloading your vault from the server…",
     error: "Sync error",
     failed: "Sync failed: {error}",
     issues_one: "{count} record couldn't sync",

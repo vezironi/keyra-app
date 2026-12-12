@@ -8,6 +8,8 @@
  * (more to do: again in 2 s), `retry` (offline or an error: backoff 15 s, 30 s, 60 s, 120 s,
  * then 300 s; saves and focus do not cut it short) or `stop` (re-login needed: no timer or
  * passive trigger runs until an explicit `now()` succeeds). A rejected run counts as `retry`.
+ * `stop()` is the same from outside; a run already in flight when it is called cannot undo
+ * it. A focus within 10 s of the last finished run is ignored.
  */
 export type RunOutcome = "ok" | "incomplete" | "retry" | "stop";
 
@@ -15,6 +17,8 @@ export const AFTER_SAVE_MS = 2000;
 export const INCOMPLETE_MS = 2000;
 export const INTERVAL_MS = 60_000;
 export const BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000];
+/** A focus within this long after the last run finished does not start another. */
+export const FOCUS_MIN_GAP_MS = 10_000;
 
 export interface SchedulerOptions {
   run: () => Promise<RunOutcome>;
@@ -48,6 +52,10 @@ export function createScheduler({ run, hasFocus }: SchedulerOptions): Scheduler 
   let failures = 0;
   let stopped = false;
   let disposed = false;
+  /** Bumped by `stop()`: a run that began before the latest stop cannot resume the scheduler. */
+  let stopEpoch = 0;
+  /** When the last run finished (ms), for the focus gap. */
+  let lastFinished = -Infinity;
 
   const clear = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -67,8 +75,11 @@ export function createScheduler({ run, hasFocus }: SchedulerOptions): Scheduler 
     }, ms);
   };
 
-  const settle = (outcome: RunOutcome) => {
+  const settle = (outcome: RunOutcome, epoch: number) => {
     if (disposed) return;
+    lastFinished = Date.now();
+    // stop() came in while this run was in flight: it stays stopped whatever the run says.
+    if (epoch !== stopEpoch) outcome = "stop";
     if (outcome === "stop") {
       stopped = true;
       queued = false;
@@ -99,6 +110,7 @@ export function createScheduler({ run, hasFocus }: SchedulerOptions): Scheduler 
     // This run covers whatever a pending timer was for.
     clear();
     queued = false;
+    const epoch = stopEpoch;
     const p = (async () => {
       let outcome: RunOutcome;
       try {
@@ -107,7 +119,7 @@ export function createScheduler({ run, hasFocus }: SchedulerOptions): Scheduler 
         outcome = "retry";
       }
       inflight = null;
-      settle(outcome);
+      settle(outcome, epoch);
     })();
     inflight = p;
     return p;
@@ -122,12 +134,13 @@ export function createScheduler({ run, hasFocus }: SchedulerOptions): Scheduler 
       if (passive()) arm("save", AFTER_SAVE_MS);
     },
     focus: () => {
-      if (!passive()) return;
+      if (!passive() || Date.now() - lastFinished < FOCUS_MIN_GAP_MS) return;
       clear();
       if (inflight) queued = true;
       else void start();
     },
     stop: () => {
+      stopEpoch++;
       stopped = true;
       queued = false;
       clear();

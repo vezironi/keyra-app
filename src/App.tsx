@@ -44,7 +44,7 @@ type Phase =
   | { kind: "loading" }
   | { kind: "setup" }
   | { kind: "locked"; mode: VaultKind }
-  | { kind: "unlocked"; data: VaultData; session: number; account?: CacheState }
+  | { kind: "unlocked"; data: VaultData; session: number; account?: CacheState; downloading?: boolean }
   /** Account mode: the cache opened but is not a cache the engine can use. */
   | { kind: "cacheError" };
 
@@ -212,7 +212,7 @@ export default function App() {
   const redownload = async () => {
     const account = freshCache(emptyVault());
     await api.account.save(serializeCache(account, account.data));
-    setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+    setPhase({ kind: "unlocked", data: account.data, account, session: Date.now(), downloading: true });
   };
 
   /** Cache error: remove the account from this device. */
@@ -237,7 +237,7 @@ export default function App() {
       {phase.kind === "unlocked" && (
         <VaultProvider key={phase.session} initial={phase.data} account={phase.account} onLock={onLock} onDeleted={onDeleted} toast={toast} openSearch={() => setSearchOpen(true)}>
           {/* Keyed by language so a language switch re-renders every page. */}
-          <Shell key={lang} searchOpen={searchOpen} setSearchOpen={setSearchOpen} onPrefsChange={onPrefsChange} />
+          <Shell key={lang} searchOpen={searchOpen} setSearchOpen={setSearchOpen} onPrefsChange={onPrefsChange} downloading={!!phase.downloading} />
         </VaultProvider>
       )}
 
@@ -246,7 +246,18 @@ export default function App() {
   );
 }
 
-function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boolean; setSearchOpen: (v: boolean) => void; onPrefsChange: (p: Prefs) => void }) {
+function Shell({
+  searchOpen,
+  setSearchOpen,
+  onPrefsChange,
+  downloading,
+}: {
+  searchOpen: boolean;
+  setSearchOpen: (v: boolean) => void;
+  onPrefsChange: (p: Prefs) => void;
+  /** Re-downloading after a cache error: cover the (empty) vault until the first sync settles. */
+  downloading: boolean;
+}) {
   const { data, update, nav, lock, toast, mode, saveNow, sync } = useVault();
   const { autoBackupDays, autoBackupDir, autoBackupKeep } = data.settings;
   const lastAutoBackup = useRef(data.lastAutoBackup);
@@ -429,6 +440,12 @@ function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boole
       </div>
       <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
       {mode === "account" && <ReloginDialog />}
+      {downloading && !sync.firstRunDone && (
+        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-canvas text-fg-3">
+          <Loader2 className="animate-spin" />
+          <p className="text-sm font-medium">{t("sync.downloading")}</p>
+        </div>
+      )}
       {isTauri && browserIntegration && <BrowserBridge />}
     </div>
   );

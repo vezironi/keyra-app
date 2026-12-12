@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { AFTER_SAVE_MS, BACKOFF_MS, INCOMPLETE_MS, INTERVAL_MS, createScheduler, type RunOutcome } from "./schedule";
+import { AFTER_SAVE_MS, BACKOFF_MS, FOCUS_MIN_GAP_MS, INCOMPLETE_MS, INTERVAL_MS, createScheduler, type RunOutcome } from "./schedule";
 
 /** A run whose outcome the test decides; each call resolves after `ms` of fake time. */
 function runner(outcomes: RunOutcome[] = [], ms = 0) {
@@ -173,6 +173,43 @@ describe("sync scheduler", () => {
     await s.now();
     await vi.advanceTimersByTimeAsync(60_000);
     expect(r.calls).toEqual([0, 600_000, 660_000]);
+    s.dispose();
+  });
+
+  it("stop() during a run stays stopped even if that run then succeeds", async () => {
+    const r = runner(["ok", "ok"], 1000);
+    const s = createScheduler({ run: r.run, hasFocus });
+    const p = s.now();
+    await vi.advanceTimersByTimeAsync(500);
+    s.stop();
+    await vi.advanceTimersByTimeAsync(500);
+    await p;
+    expect(s.paused()).toBe(true);
+    s.afterSave();
+    s.focus();
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(r.calls).toEqual([0]);
+    // An explicit run started after the stop (the re-login) resumes.
+    const q = s.now();
+    await vi.advanceTimersByTimeAsync(1000);
+    await q;
+    expect(s.paused()).toBe(false);
+    s.dispose();
+  });
+
+  it("skips a focus run within 10 s of the last finished run", async () => {
+    expect(FOCUS_MIN_GAP_MS).toBe(10_000);
+    const r = runner();
+    const s = createScheduler({ run: r.run, hasFocus });
+    await s.now();
+    await vi.advanceTimersByTimeAsync(9_999);
+    s.focus();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.calls).toEqual([0]);
+    await vi.advanceTimersByTimeAsync(1);
+    s.focus();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(r.calls).toEqual([0, 10_000]);
     s.dispose();
   });
 

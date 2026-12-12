@@ -759,6 +759,7 @@ export const tr = {
       signOut: "Çıkış yap",
       title: "Hesap verileri okunamadı",
     },
+    downloading: "Kasanız sunucudan indiriliyor…",
     error: "Senkronizasyon hatası",
     failed: "Senkronizasyon başarısız: {error}",
     issues_one: "{count} kayıt senkronize edilemedi",

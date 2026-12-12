@@ -7,6 +7,7 @@ import { createScheduler, type RunOutcome, type Scheduler } from "./sync/schedul
 import { createTransport } from "./sync/transport";
 import { serializeCache } from "./sync/cache";
 import { canonicalJson } from "./sync/records";
+import { createWriteQueue } from "./writeQueue";
 import { t } from "@/i18n";
 
 export type SaveState = "saved" | "saving" | "error";
@@ -29,6 +30,8 @@ export interface SyncInfo {
   issues: SyncIssue[];
   /** The error code behind `status === "error"`. */
   error: string;
+  /** The session's first run has finished (whatever its outcome). */
+  firstRunDone: boolean;
   reloginOpen: boolean;
   setReloginOpen: (open: boolean) => void;
   /** Signed in again: back to idle and sync. */
@@ -132,7 +135,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
   const timer = useRef<number | undefined>(undefined);
   const clipTimer = useRef<number | undefined>(undefined);
   /** Writes run one at a time, in order. */
-  const writes = useRef<Promise<void>>(Promise.resolve());
+  const writes = useRef(createWriteQueue());
 
   // Account mode only.
   const mode = account ? "account" : "local";
@@ -146,6 +149,8 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
   const [reloginOpen, setReloginOpen] = useState(false);
   /** The last settled status, so a toast fires once per transition, not per retry. */
   const settled = useRef<SyncStatus>("idle");
+  /** Set by a re-login error until `relogged()`: no run result may clear it. */
+  const reloginNeeded = useRef(false);
 
   /**
    * Persists `d`: the local vault file, or the account cache paired with the sync state of
@@ -154,24 +159,29 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
   const write = useCallback((d: VaultData) => {
     const st = cacheState.current;
     const json = st ? serializeCache(st, d) : JSON.stringify(d);
-    const p = writes.current.then(() => (st ? api.account.save(json) : api.save(json)));
-    writes.current = p.catch(() => {});
-    return p;
+    return writes.current.enqueue(() => (st ? api.account.save(json) : api.save(json)));
   }, []);
 
+  /**
+   * Writes the pending edit, then waits for every write queued before it (a debounced save
+   * may already sit behind a sync run's save). When it resolves everything is on disk, so
+   * lock, deleteAccount and saveNow cannot overtake a queued save.
+   */
   const flush = useCallback(async () => {
     const snapshot = pending.current;
-    if (!snapshot) return;
     pending.current = null;
-    try {
-      await write(snapshot);
-      setSaveState(pending.current ? "saving" : "saved");
-      setSavedAt(Date.now());
-      scheduler.current?.afterSave();
-    } catch (e) {
-      setSaveState("error");
-      toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
+    if (snapshot) {
+      try {
+        await write(snapshot);
+        setSaveState(pending.current ? "saving" : "saved");
+        setSavedAt(Date.now());
+        scheduler.current?.afterSave();
+      } catch (e) {
+        setSaveState("error");
+        toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
+      }
     }
+    await writes.current.idle();
   }, [toast, write]);
 
   const update = useCallback(
@@ -206,7 +216,10 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
         else if (next === "error") toast(t("sync.failed", { error: errorMessage(error) }), "error");
       }
       // Only explicit actions reach this again while paused, so asking each time is fine.
-      if (next === "relogin") setReloginOpen(true);
+      if (next === "relogin") {
+        reloginNeeded.current = true;
+        setReloginOpen(true);
+      }
       settled.current = next;
     },
     [toast],
@@ -223,6 +236,10 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
       r = await runEngine(st, dataRef.current, tr);
     } catch (e) {
       if (transport.current !== tr) return "stop";
+      if (reloginNeeded.current) {
+        setSyncStatus("relogin");
+        return "stop";
+      }
       settle("error", codeOf(e));
       return "retry";
     }
@@ -239,8 +256,11 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
     }
     try {
       await write(dataRef.current);
+      // Locked while saving: the vault is closed, so leave the local copies alone.
+      if (transport.current !== tr) return "stop";
       await applyRemovals(tr, rb.removeLocal);
     } catch (e) {
+      if (transport.current !== tr) return "stop";
       setSaveState("error");
       toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
       settle("error", codeOf(e));
@@ -249,6 +269,11 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
     setIssues(issuesOf(r.report.skipped, rb.state.undecryptable));
 
     const err = r.report.error;
+    // requireRelogin() during this run: a result from before it cannot clear it.
+    if (reloginNeeded.current && !RELOGIN_ERRORS.has(err ?? "")) {
+      setSyncStatus("relogin");
+      return "stop";
+    }
     if (!err) {
       if (!r.report.incomplete) setLastSyncedAt(Date.now());
       settle("idle");
@@ -270,8 +295,15 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
     settle("error", err);
     return "retry";
   };
+  const [firstRunDone, setFirstRunDone] = useState(false);
   const runRef = useRef(runSync);
-  runRef.current = runSync;
+  runRef.current = async () => {
+    try {
+      return await runSync();
+    } finally {
+      setFirstRunDone(true);
+    }
+  };
 
   // Account mode: a fresh Transport and scheduler per session; the first sync runs on unlock.
   useEffect(() => {
@@ -306,6 +338,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
   }, [account, settle]);
 
   const relogged = useCallback(() => {
+    reloginNeeded.current = false;
     setReloginOpen(false);
     settle("idle");
     void scheduler.current?.now();
@@ -386,6 +419,7 @@ export function VaultProvider({ initial, account, onLock, onDeleted, toast, open
     run: runNow,
     issues,
     error: syncError,
+    firstRunDone,
     reloginOpen,
     setReloginOpen,
     relogged,
