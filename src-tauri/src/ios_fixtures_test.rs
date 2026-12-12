@@ -95,6 +95,19 @@ fn desktop_fixtures_for_ios() {
     assert_eq!(backup, with_attachment(demo(), ATTACHMENT_ID, DESKTOP_ATTACHMENT.len()));
 }
 
+/// `from-ios/backup-app.keyra`: a backup as the iOS app's Backups screen writes it
+/// (`Backups.localBackup`: the stored vault file re-encoded with its sealed attachment files). It
+/// must import here with every item and the attachment's bytes.
+#[test]
+fn opens_ios_app_backup() {
+    const IOS_APP_ATTACHMENT_ID: &str = "1f8fad5bd9cb469fa16570867728950e";
+    let path = fixtures().join("from-ios").join("backup-app.keyra");
+    let data = open_fixture(&path, Some(IOS_ATTACHMENT));
+    assert_eq!(data, with_attachment(demo(), IOS_APP_ATTACHMENT_ID, IOS_ATTACHMENT.len()));
+    let file = read_file(&path).unwrap();
+    assert!(file.attachments.contains_key(IOS_APP_ATTACHMENT_ID));
+}
+
 #[test]
 fn opens_files_written_by_ios() {
     let dir = fixtures().join("from-ios");

@@ -9,7 +9,8 @@
  * zero-knowledge, so it only sees opaque base64 of the right shapes; the byte-exact crypto is
  * covered by the Rust vector tests. Only loopback servers are accepted.
  */
-import { readFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { emptyVault } from "../defaults";
 import type { LoginItem, VaultData } from "../types";
@@ -18,6 +19,7 @@ import { generateTotp, parseTotp } from "../totp";
 import { freshCache } from "./cache";
 import { applyRemovals, hasUnsynced, rebase, sync, type CacheState, type Change, type PullResponse, type PushResponse, type Transport, type WireRecord } from "./engine";
 import { canonicalJson } from "./records";
+import { authKey, masterKey, openBlob, openFile, recordAad, sealBlob, sealFile, VAULT_KEY_AAD, wrapKey, type Kdf } from "./e2eCrypto";
 
 const SERVER = process.env.KEYRA_E2E_SERVER ?? "";
 const MAILBOX = process.env.KEYRA_E2E_MAILBOX ?? "";
@@ -291,5 +293,85 @@ describe.skipIf(!SERVER || !MAILBOX)("e2e against a local keyra-server", () => {
 
     // Every error code the server produced has copy.
     for (const code of seenCodes) expect([...API_ERROR_CODES, ...CLIENT_API_CODES], code).toContain(code);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// desktopAndIOSShareAccount: this engine as the second client of an account the iOS client
+// (keyra-ios Tests/KeyraE2ETests) created, with the real protocol crypto (e2eCrypto.ts). The iOS
+// test starts it through `pnpm exec vitest run src/lib/sync/server.e2e.test.ts -t
+// desktopAndIOSShareAccount` with KEYRA_E2E_SERVER and KEYRA_E2E_HANDOFF (a JSON file:
+// { email, password, itemId, attachmentId, attachmentText, out }); the results go to `out`.
+// ---------------------------------------------------------------------------------------------
+
+const HANDOFF = process.env.KEYRA_E2E_HANDOFF ?? "";
+
+/** A Device whose transport seals and opens records under the real vault key. */
+class RealDevice extends Device {
+  private vaultKey: Uint8Array;
+  constructor(name: string, tokens: Tokens, vaultKey: Uint8Array) {
+    super(name, tokens);
+    this.vaultKey = vaultKey;
+  }
+
+  override transport(): Transport {
+    const t = super.transport();
+    const key = this.vaultKey;
+    return {
+      ...t,
+      seal: async (recs) => recs.map((r) => sealBlob(key, new TextEncoder().encode(r.plain), recordAad(r.kind, r.id))),
+      open: async (recs: WireRecord[]) =>
+        recs.map((r) => {
+          try {
+            return new TextDecoder("utf-8", { fatal: true }).decode(openBlob(key, r, recordAad(r.type, r.id)));
+          } catch {
+            return new Error("decrypt_failed");
+          }
+        }),
+    };
+  }
+}
+
+describe.skipIf(!SERVER || !HANDOFF)("desktop and iOS share an account", () => {
+  it("desktopAndIOSShareAccount", { timeout: 60_000 }, async () => {
+    expect(SERVER).toMatch(LOOPBACK);
+    const input = JSON.parse(readFileSync(HANDOFF, "utf8")) as { email: string; password: string; itemId: string; attachmentId: string; attachmentText: string; out: string };
+
+    // ---- sign in as the desktop does: prelogin, Argon2id, auth key; unwrap the vault key ----
+    const pre = await call<{ kdfSalt: string; kdf: Kdf }>("POST", "/v1/auth/prelogin", { email: input.email });
+    const master = masterKey(input.password, new Uint8Array(Buffer.from(pre.kdfSalt, "base64")), pre.kdf);
+    const signedIn = await call<Tokens & { wrappedVaultKey: { nonce: string; ciphertext: string } }>("POST", "/v1/auth/login", { email: input.email, authKey: b64(authKey(master)), deviceName: "Desktop e2e" });
+    const vaultKey = openBlob(wrapKey(master), signedIn.wrappedVaultKey, VAULT_KEY_AAD);
+    const d = new RealDevice("Desktop", signedIn, vaultKey);
+
+    // ---- pull what the phone wrote: the item opens, its attachment decrypts with its fileKey ----
+    await d.sync();
+    const shared = d.item(input.itemId);
+    expect(shared.name).toBe("Shared from iOS");
+    expect(shared.password).toBe("ios-pw");
+    const att = shared.attachments[0];
+    expect(att.id).toBe(input.attachmentId);
+    const redirect = await fetch(`${SERVER}/v1/attachments/${att.id}`, { headers: { authorization: `Bearer ${d.tokens.accessToken}` }, redirect: "manual" });
+    expect(redirect.status).toBe(302);
+    const wire = new Uint8Array(await (await fetch(new URL(redirect.headers.get("location")!, SERVER))).arrayBuffer());
+    const plain = openFile(new Uint8Array(Buffer.from(att.fileKey!, "base64")), att.id, wire);
+    expect(new TextDecoder().decode(plain)).toBe(input.attachmentText);
+
+    // ---- edit the phone's item and add one with an attachment of our own ----
+    const now = new Date().toISOString();
+    const notes = "edited on desktop";
+    d.edit(input.itemId, { notes, updatedAt: now });
+    const ITEM = crypto.randomUUID();
+    const ATT = crypto.randomUUID();
+    const text = "hello from keyra desktop e2e\n";
+    const fileKey = new Uint8Array(randomBytes(32));
+    d.files.set(ATT, sealFile(fileKey, ATT, new TextEncoder().encode(text)));
+    d.data = { ...d.data, items: [...d.data.items, login(ITEM, "Added on desktop", "desktop-pw", now, [{ id: ATT, name: "desktop.txt", size: text.length, addedAt: now, fileKey: b64(fileKey) }])] };
+    d.state = { ...d.state, pendingUploads: [ATT] };
+    await d.sync();
+    expect(d.state.pendingUploads).toEqual([]);
+    expect(hasUnsynced(d.state, d.data)).toBe(false);
+
+    writeFileSync(input.out, JSON.stringify({ notes, itemId: ITEM, attachmentText: text }));
   });
 });
