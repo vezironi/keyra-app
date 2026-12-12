@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Loader2 } from "lucide-react";
+import { AlertTriangle, CloudOff, Loader2, RefreshCw } from "lucide-react";
 import { toast as sonner } from "sonner";
 import { isPermissionGranted, sendNotification } from "@tauri-apps/plugin-notification";
 import { listen } from "@tauri-apps/api/event";
@@ -255,12 +255,23 @@ export default function App() {
     setPhase(s && (s.mode === "account" || s.exists) ? { kind: "locked", mode: mode.current } : { kind: "setup" });
   };
 
-  /** Signed in (and pulled, or linked): into the vault in account mode. */
+  /**
+   * Signed in (and pulled, or linked): into the vault in account mode. `downloading`: nothing
+   * pulled yet (continued offline), so the vault is covered until the first sync brings it.
+   * Creating the account file forgets Windows Hello: say so once, as a rollback does.
+   */
   const onFlowDone = useCallback(
-    (account: CacheState, note?: string) => {
+    (account: CacheState, note?: string, downloading?: boolean) => {
       mode.current = "account";
-      setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+      setPhase({ kind: "unlocked", data: account.data, account, session: Date.now(), downloading });
       if (note) toast(note);
+      if (helloBefore.current) {
+        helloBefore.current = false;
+        void api.helloStatus().then(
+          (h) => !h.enabled && toast(t("lock.helloOff")),
+          () => {},
+        );
+      }
     },
     [toast],
   );
@@ -362,6 +373,11 @@ export default function App() {
           accountPassword={phase.accountPassword}
           localExists
           keepAccount
+          onCancel={() => {
+            // Nothing changed yet: back into the account (the password is checked again by unlock).
+            mode.current = "account";
+            api.account.unlock(phase.accountPassword).then(onUnlocked, () => setPhase({ kind: "locked", mode: "account" }));
+          }}
           onDone={onFlowDone}
           onRolledBack={() => {
             mode.current = "account";
@@ -408,6 +424,8 @@ function Shell({
   downloading: boolean;
 }) {
   const { data, update, nav, lock, toast, mode, saveNow, sync } = useVault();
+  /** "Continue" on the not-downloaded-yet cover (offline after sign-in). */
+  const [waitDismissed, setWaitDismissed] = useState(false);
   const { autoBackupDays, autoBackupDir, autoBackupKeep } = data.settings;
   const lastAutoBackup = useRef(data.lastAutoBackup);
   lastAutoBackup.current = data.lastAutoBackup;
@@ -594,6 +612,20 @@ function Shell({
         <div className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-canvas text-fg-3">
           <Loader2 className="animate-spin" />
           <p className="text-sm font-medium">{t("sync.downloading")}</p>
+        </div>
+      )}
+      {downloading && sync.firstRunDone && sync.lastSyncedAt === 0 && !waitDismissed && (
+        <div className="fixed inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-canvas px-8 text-center text-fg-3">
+          <CloudOff />
+          <p className="max-w-sm text-sm font-medium">{t("sync.notDownloaded")}</p>
+          <div className="flex gap-2">
+            <Button size="sm" variant="primary" icon={RefreshCw} onClick={() => void sync.run()}>
+              {t("sync.now")}
+            </Button>
+            <Button size="sm" onClick={() => setWaitDismissed(true)}>
+              {t("sync.continueEmpty")}
+            </Button>
+          </div>
         </div>
       )}
       {isTauri && browserIntegration && <BrowserBridge />}

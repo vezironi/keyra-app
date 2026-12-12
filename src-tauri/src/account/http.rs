@@ -22,8 +22,19 @@ use zeroize::Zeroizing;
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Connecting to any host (the API or an attachment storage target).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Per-request total for attachment transfers (up to 50 MB), instead of [`TIMEOUT`].
+/// Per-request total for attachment transfers (up to 50 MB) and `/v1/sync`, instead of [`TIMEOUT`].
 pub(crate) const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The total timeout of one API request: `/v1/sync` pages (up to 96 MB) and pushes (up to
+/// 3.5 MB) use [`TRANSFER_TIMEOUT`] so a slow link is not mistaken for offline; the rest
+/// [`TIMEOUT`]. The connect timeout stays [`CONNECT_TIMEOUT`] for both.
+pub(crate) fn request_timeout(path: &str) -> Duration {
+    let route = path.split_once('?').map_or(path, |(r, _)| r);
+    if route == "/v1/sync" {
+        TRANSFER_TIMEOUT
+    } else {
+        TIMEOUT
+    }
+}
 /// Largest error body read from a raw (attachment) response.
 const MAX_ERROR_BODY: usize = 64 * 1024;
 /// Refresh the access token when fewer than this many seconds remain.
@@ -190,7 +201,7 @@ impl<'a> Client<'a> {
 
     /// One request; `Err` for a network failure or a non-2xx status (with that status).
     async fn send(&self, method: &Method, path: &str, body: Option<&Value>, token: Option<&str>) -> Result<Value, (u16, String)> {
-        let mut req = self.http.request(method.clone(), self.url(path));
+        let mut req = self.http.request(method.clone(), self.url(path)).timeout(request_timeout(path));
         if let Some(token) = token {
             req = req.bearer_auth(token);
         }
@@ -471,6 +482,17 @@ mod tests {
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
         tauri::async_runtime::block_on(f)
+    }
+
+    #[test]
+    fn sync_requests_use_the_transfer_timeout() {
+        for path in ["/v1/sync", "/v1/sync?since=0", "/v1/sync?since=12&resume=1"] {
+            assert_eq!(request_timeout(path), TRANSFER_TIMEOUT, "{path}");
+        }
+        for path in ["/v1/account", "/v1/auth/login", "/v1/synced", "/v1/sync/x", "/v1/attachments"] {
+            assert_eq!(request_timeout(path), TIMEOUT, "{path}");
+        }
+        assert!(CONNECT_TIMEOUT < TIMEOUT);
     }
 
     #[test]

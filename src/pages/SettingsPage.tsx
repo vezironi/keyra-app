@@ -673,8 +673,10 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
           {t("settings.backup.exportButton")}
         </Button>
       </Row>
-      <Row label={t("settings.backup.import")} description={t("settings.backup.importDesc")}>
-        <Button icon={Upload} onClick={pickImport} disabled={!isTauri}>
+      {/* Account mode: a restore would replace the synced vault (and delete everything on the
+          server), so it is not offered; the description says how to do it instead. */}
+      <Row label={t("settings.backup.import")} description={t(mode === "account" ? "settings.backup.importAccount" : "settings.backup.importDesc")}>
+        <Button icon={Upload} onClick={pickImport} disabled={!isTauri || mode === "account"}>
           {t("settings.backup.importButton")}
         </Button>
       </Row>

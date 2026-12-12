@@ -44,7 +44,20 @@ export const API_ERROR_CODES = [
 export const CLIENT_API_CODES = ["invalid_response", "response_too_large", "unknown"] as const;
 
 /** Local (non-server) codes the account flows show. */
-export const LOCAL_ERROR_CODES = ["offline", "session_expired", "password_too_short", "invalid_recovery_code", "file_too_large", "password_changed_local_failed"] as const;
+export const LOCAL_ERROR_CODES = [
+  "offline",
+  "session_expired",
+  "password_too_short",
+  "invalid_recovery_code",
+  "file_too_large",
+  "password_changed_local_failed",
+  // Crypto and record codes from src-tauri (crypto.rs, files.rs, records.rs).
+  "kdf_failed",
+  "invalid_file_key",
+  "decrypt_failed",
+  "batch_too_large",
+  "invalid_kind",
+] as const;
 
 export type ApiErrorCode = (typeof API_ERROR_CODES)[number];
 

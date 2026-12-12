@@ -621,6 +621,7 @@ function Leftovers() {
                   when: f.modifiedMs ? relativeSince(f.modifiedMs) : "—",
                 })}
               </div>
+              {f.kind === "accountReplaced" && <div className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-400">{t("settings.account.leftovers.accountReplacedHint")}</div>}
             </div>
             <Button size="sm" variant="danger" icon={Trash2} disabled={busy} onClick={() => setDeleting(f)}>
               {t("settings.account.leftovers.delete")}
@@ -631,7 +632,7 @@ function Leftovers() {
       <ConfirmModal
         open={!!deleting}
         title={t("settings.account.leftovers.deleteTitle")}
-        message={t("settings.account.leftovers.deleteConfirm", { name: deleting?.name ?? "" })}
+        message={t(deleting?.kind === "accountReplaced" ? "settings.account.leftovers.deleteConfirmAccount" : "settings.account.leftovers.deleteConfirm", { name: deleting?.name ?? "" })}
         confirmLabel={t("settings.account.leftovers.delete")}
         onConfirm={() => deleting && void remove(deleting)}
         onClose={() => setDeleting(null)}

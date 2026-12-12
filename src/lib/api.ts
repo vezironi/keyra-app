@@ -238,6 +238,14 @@ const mock = {
   password: "",
 };
 
+/**
+ * The account mock below (`mockAccount`, `mockServer`) exists only in `pnpm dev`
+ * (`import.meta.env.DEV`): production and demo builds fold the dev branch away, so no
+ * account password is ever written to storage outside dev. The web demo needs no account
+ * mock (account flows are hidden there); it gets an inert stand-in with no account.
+ */
+const DEV_MOCK = import.meta.env.DEV;
+
 /** Dev-only stand-in for `account.keyra`: kept UNENCRYPTED in localStorage, like the mock vault. */
 interface MockAccount {
   server: string;
@@ -246,17 +254,39 @@ interface MockAccount {
   cache: string;
 }
 
-const mockAccount = {
-  key: "keyra-dev-account",
-  unlocked: false,
-  sessionId: null as string | null,
-  read(): MockAccount | null {
-    return JSON.parse(localStorage.getItem(this.key) ?? "null");
-  },
-  write(account: MockAccount) {
-    localStorage.setItem(this.key, JSON.stringify(account));
-  },
-};
+const mockAccount = DEV_MOCK
+  ? {
+      key: "keyra-dev-account",
+      unlocked: false,
+      sessionId: null as string | null,
+      read(): MockAccount | null {
+        return JSON.parse(localStorage.getItem(this.key) ?? "null");
+      },
+      write(account: MockAccount) {
+        localStorage.setItem(this.key, JSON.stringify(account));
+      },
+    }
+  : {
+      key: "",
+      unlocked: false,
+      sessionId: null as string | null,
+      read: (): MockAccount | null => null,
+      write(_account: MockAccount): void {
+        throw "desktop_only";
+      },
+    };
+
+/** Outside dev: any use of the server mock is `desktop_only`. */
+function noMock(): never {
+  return new Proxy(
+    {},
+    {
+      get() {
+        throw "desktop_only";
+      },
+    },
+  ) as never;
+}
 
 /** A wire record as the server stores it (API.md "Sync"). */
 interface MockWireRecord {
@@ -286,99 +316,101 @@ const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
  * sign-in (with 2FA), recovery and a basic sync in `pnpm dev`. Mailed codes are
  * printed to the console; any 6 digits pass as a TOTP code.
  */
-const mockServer = {
-  users: new Map<string, MockUser>(),
-  codes: new Map<string, string>(),
-  challenge: null as null | { id: string; email: string; server: string },
+const mockServer = DEV_MOCK
+  ? {
+      users: new Map<string, MockUser>(),
+      codes: new Map<string, string>(),
+      challenge: null as null | { id: string; email: string; server: string },
 
-  checkServer(server: string): string {
-    const s = server.trim().replace(/\/+$/, "");
-    if (!/^https:\/\/[^/?#@]+/.test(s) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(s)) throw "invalid_server";
-    return s;
-  },
-  email: (email: string) => email.trim().toLowerCase(),
-  mail(email: string, purpose: string) {
-    const code = String(Math.floor(100000 + Math.random() * 900000));
-    this.codes.set(`${purpose}:${email}`, code);
-    console.info(`[dev mock server] ${purpose} code for ${email}: ${code}`);
-  },
-  spendCode(email: string, purpose: string, code: string) {
-    if (this.codes.get(`${purpose}:${email}`) !== code.trim()) return false;
-    this.codes.delete(`${purpose}:${email}`);
-    return true;
-  },
-  /** 26 Crockford symbols; the last carries 3 data bits and 2 zero pad bits, like a real kit. */
-  newKit(): string {
-    const bytes = crypto.getRandomValues(new Uint8Array(26));
-    const symbols = Array.from(bytes, (b, i) => CROCKFORD[i === 25 ? (b % 8) * 4 : b % 32]);
-    return (symbols.join("").match(/.{1,4}/g) ?? []).join("-");
-  },
-  sameKit: (a: string, b: string) => {
-    const norm = (k: string) => k.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
-    return norm(a) === norm(b);
-  },
-  user(): MockUser {
-    const a = mockAccount.read();
-    if (!a || !mockAccount.unlocked) throw "vault_locked";
-    // The fake server is in memory: after a page reload it no longer knows the account.
-    const u = this.users.get(a.email);
-    if (!u) throw "session_expired";
-    return u;
-  },
-  signIn(server: string, email: string, password: string) {
-    const prev = mockAccount.read();
-    const cache = prev && prev.email === email && prev.server === server ? prev.cache : "";
-    mockAccount.write({ server, email, password, cache });
-    mockAccount.unlocked = true;
-    mockAccount.sessionId = crypto.randomUUID();
-  },
-  request(method: string, path: string, body: unknown): unknown {
-    const u = this.user();
-    const [route, query = ""] = path.split("?");
-    const params = new URLSearchParams(query);
-    if (method === "GET" && route === "/v1/sync") {
-      const since = Number(params.get("since") ?? "0");
-      const all = [...u.records.values()].sort((x, y) => x.seq - y.seq);
-      const full = since === 0 || since > u.seq;
-      const records = full ? all.filter((r) => !r.deleted) : all.filter((r) => r.seq > since);
-      return { seq: u.seq, fullResync: full, hasMore: false, records };
-    }
-    if (method === "POST" && route === "/v1/sync") {
-      type Change = Omit<MockWireRecord, "revision" | "seq"> & { baseRevision: number };
-      const changes = (body as { changes?: Change[] } | undefined)?.changes ?? [];
-      const accepted: { id: string; revision: number; seq: number }[] = [];
-      const conflicts: MockWireRecord[] = [];
-      for (const { baseRevision, ...c } of changes) {
-        const stored = u.records.get(c.id);
-        if ((stored?.revision ?? 0) !== baseRevision) {
-          // A base revision for a record the server lacks gets the synthetic revision-0 tombstone.
-          conflicts.push(stored ?? { id: c.id, type: c.type, revision: 0, seq: 0, deleted: true, keyId: null, nonce: "", ciphertext: "" });
-          continue;
+      checkServer(server: string): string {
+        const s = server.trim().replace(/\/+$/, "");
+        if (!/^https:\/\/[^/?#@]+/.test(s) && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/.test(s)) throw "invalid_server";
+        return s;
+      },
+      email: (email: string) => email.trim().toLowerCase(),
+      mail(email: string, purpose: string) {
+        const code = String(Math.floor(100000 + Math.random() * 900000));
+        this.codes.set(`${purpose}:${email}`, code);
+        console.info(`[dev mock server] ${purpose} code for ${email}: ${code}`);
+      },
+      spendCode(email: string, purpose: string, code: string) {
+        if (this.codes.get(`${purpose}:${email}`) !== code.trim()) return false;
+        this.codes.delete(`${purpose}:${email}`);
+        return true;
+      },
+      /** 26 Crockford symbols; the last carries 3 data bits and 2 zero pad bits, like a real kit. */
+      newKit(): string {
+        const bytes = crypto.getRandomValues(new Uint8Array(26));
+        const symbols = Array.from(bytes, (b, i) => CROCKFORD[i === 25 ? (b % 8) * 4 : b % 32]);
+        return (symbols.join("").match(/.{1,4}/g) ?? []).join("-");
+      },
+      sameKit: (a: string, b: string) => {
+        const norm = (k: string) => k.toUpperCase().replace(/[-\s]/g, "").replace(/O/g, "0").replace(/[IL]/g, "1");
+        return norm(a) === norm(b);
+      },
+      user(): MockUser {
+        const a = mockAccount.read();
+        if (!a || !mockAccount.unlocked) throw "vault_locked";
+        // The fake server is in memory: after a page reload it no longer knows the account.
+        const u = this.users.get(a.email);
+        if (!u) throw "session_expired";
+        return u;
+      },
+      signIn(server: string, email: string, password: string) {
+        const prev = mockAccount.read();
+        const cache = prev && prev.email === email && prev.server === server ? prev.cache : "";
+        mockAccount.write({ server, email, password, cache });
+        mockAccount.unlocked = true;
+        mockAccount.sessionId = crypto.randomUUID();
+      },
+      request(method: string, path: string, body: unknown): unknown {
+        const u = this.user();
+        const [route, query = ""] = path.split("?");
+        const params = new URLSearchParams(query);
+        if (method === "GET" && route === "/v1/sync") {
+          const since = Number(params.get("since") ?? "0");
+          const all = [...u.records.values()].sort((x, y) => x.seq - y.seq);
+          const full = since === 0 || since > u.seq;
+          const records = full ? all.filter((r) => !r.deleted) : all.filter((r) => r.seq > since);
+          return { seq: u.seq, fullResync: full, hasMore: false, records };
         }
-        const rec: MockWireRecord = { ...c, keyId: null, revision: baseRevision + 1, seq: ++u.seq };
-        u.records.set(c.id, rec);
-        accepted.push({ id: c.id, revision: rec.revision, seq: rec.seq });
-      }
-      return { seq: u.seq, accepted, conflicts };
+        if (method === "POST" && route === "/v1/sync") {
+          type Change = Omit<MockWireRecord, "revision" | "seq"> & { baseRevision: number };
+          const changes = (body as { changes?: Change[] } | undefined)?.changes ?? [];
+          const accepted: { id: string; revision: number; seq: number }[] = [];
+          const conflicts: MockWireRecord[] = [];
+          for (const { baseRevision, ...c } of changes) {
+            const stored = u.records.get(c.id);
+            if ((stored?.revision ?? 0) !== baseRevision) {
+              // A base revision for a record the server lacks gets the synthetic revision-0 tombstone.
+              conflicts.push(stored ?? { id: c.id, type: c.type, revision: 0, seq: 0, deleted: true, keyId: null, nonce: "", ciphertext: "" });
+              continue;
+            }
+            const rec: MockWireRecord = { ...c, keyId: null, revision: baseRevision + 1, seq: ++u.seq };
+            u.records.set(c.id, rec);
+            accepted.push({ id: c.id, revision: rec.revision, seq: rec.seq });
+          }
+          return { seq: u.seq, accepted, conflicts };
+        }
+        if (method === "GET" && route === "/v1/account") {
+          const a = mockAccount.read()!;
+          return { email: a.email, totpEnabled: u.totp === "on", storageUsed: 0, storageQuota: 104857600, recordBytes: 0, recordQuota: 52428800, deletionScheduledFor: null };
+        }
+        if (method === "GET" && route === "/v1/account/sessions") {
+          const now = new Date().toISOString();
+          return [{ id: mockAccount.sessionId, deviceName: "Browser (dev)", createdAt: now, lastUsedAt: now, current: true }];
+        }
+        if (method === "DELETE" && route.startsWith("/v1/account/sessions/")) return {};
+        if (method === "GET" && route === "/v1/attachments") return [];
+        throw "invalid_request";
+      },
+      reauth(password: string): MockUser {
+        const u = this.user();
+        if (u.password !== password) throw "api:invalid_credentials";
+        return u;
+      },
     }
-    if (method === "GET" && route === "/v1/account") {
-      const a = mockAccount.read()!;
-      return { email: a.email, totpEnabled: u.totp === "on", storageUsed: 0, storageQuota: 104857600, recordBytes: 0, recordQuota: 52428800, deletionScheduledFor: null };
-    }
-    if (method === "GET" && route === "/v1/account/sessions") {
-      const now = new Date().toISOString();
-      return [{ id: mockAccount.sessionId, deviceName: "Browser (dev)", createdAt: now, lastUsedAt: now, current: true }];
-    }
-    if (method === "DELETE" && route.startsWith("/v1/account/sessions/")) return {};
-    if (method === "GET" && route === "/v1/attachments") return [];
-    throw "invalid_request";
-  },
-  reauth(password: string): MockUser {
-    const u = this.user();
-    if (u.password !== password) throw "api:invalid_credentials";
-    return u;
-  },
-};
+  : noMock();
 
 /** Browser dev mock only: reversible "sealing" (base64 of UTF-8), never used in the app. */
 function mockSeal(text: string): string {
