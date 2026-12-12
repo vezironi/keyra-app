@@ -137,8 +137,9 @@ pub(crate) fn commit(pending: Vec<(PathBuf, PathBuf)>) {
     }
 }
 
+/// Legacy attachments are sealed with the local vault key; account mode has its own store.
 fn key(state: &VaultState) -> Result<Zeroizing<[u8; 32]>, String> {
-    vault::session_key(state).ok_or_else(|| "vault_locked".to_string())
+    vault::local_key(state)
 }
 
 #[tauri::command]

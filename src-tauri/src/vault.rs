@@ -7,11 +7,16 @@
 //! document owned by the frontend. On disk it is encrypted with XChaCha20-Poly1305
 //! using a 256-bit key derived from the master password with Argon2id. The derived
 //! key lives only in memory while the vault is unlocked and is zeroized on lock.
+//!
+//! The session has a mode: `Local` (this file) or `Account` (`account.keyra`, see
+//! `account::cache`). Commands that read or write `vault.keyra` through the session
+//! refuse in account mode with `wrong_mode`; `vault_lock` locks either mode.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -31,7 +36,7 @@ const AUTO_PREFIX: &str = "keyra-auto-";
 const MAX_IMPORT_BYTES: u64 = 50 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
-struct KdfParams {
+pub(crate) struct KdfParams {
     m_cost: u32,
     t_cost: u32,
     p_cost: u32,
@@ -45,7 +50,7 @@ impl Default for KdfParams {
 }
 
 #[derive(Serialize, Deserialize)]
-struct VaultFile {
+pub(crate) struct VaultFile {
     version: u32,
     kdf: KdfParams,
     salt: String,
@@ -56,24 +61,74 @@ struct VaultFile {
     attachments: BTreeMap<String, String>,
 }
 
-struct Session {
-    key: Zeroizing<[u8; 32]>,
-    salt: [u8; 16],
-    kdf: KdfParams,
+pub(crate) struct Session {
+    /// The key that seals this mode's file: the Argon2id key of `vault.keyra` in local
+    /// mode, the cache key (HKDF of the vault key) of `account.keyra` in account mode.
+    pub(crate) key: Zeroizing<[u8; 32]>,
+    pub(crate) mode: Mode,
+}
+
+pub(crate) enum Mode {
+    Local { salt: [u8; 16], kdf: KdfParams },
+    Account(AccountSession),
+}
+
+#[allow(dead_code)] // session_id/access are used by the auth commands
+pub(crate) struct AccountSession {
+    pub(crate) vault_key: Zeroizing<[u8; 32]>,
+    pub(crate) server: String,
+    pub(crate) email: String,
+    pub(crate) session_id: Option<String>,
+    /// Access token and when it was obtained; memory only.
+    pub(crate) access: Option<(String, Instant)>,
+}
+
+impl Session {
+    pub(crate) fn account(&self) -> Option<&AccountSession> {
+        match &self.mode {
+            Mode::Account(a) => Some(a),
+            Mode::Local { .. } => None,
+        }
+    }
 }
 
 #[derive(Default)]
-pub struct VaultState(Mutex<Option<Session>>);
+pub struct VaultState(pub(crate) Mutex<Option<Session>>);
 
 #[derive(Serialize)]
 pub struct VaultStatus {
+    /// Whether `vault.keyra` (the local vault) exists.
     exists: bool,
+    /// Whether a session of either mode is open.
     unlocked: bool,
     path: String,
+    /// `"account"` if `account.keyra` exists (it wins over a local vault), else
+    /// `"local"` if `vault.keyra` exists, else `"none"`.
+    mode: &'static str,
 }
 
+/// The session if it is a local one: `vault_locked` without a session, `wrong_mode` in account mode.
+fn require_local(session: &Option<Session>) -> Result<&Session, String> {
+    match session {
+        None => Err("vault_locked".into()),
+        Some(s) if s.account().is_some() => Err("wrong_mode".into()),
+        Some(s) => Ok(s),
+    }
+}
+
+fn refuse_account(state: &VaultState) -> Result<(), String> {
+    match state.0.lock().unwrap().as_ref() {
+        Some(s) if s.account().is_some() => Err("wrong_mode".into()),
+        _ => Ok(()),
+    }
+}
+
+/// The app data dir, or `KEYRA_DATA_DIR` when set (to run two instances side by side).
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let dir = match std::env::var_os("KEYRA_DATA_DIR").filter(|v| !v.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => app.path().app_data_dir().map_err(|e| e.to_string())?,
+    };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -93,6 +148,7 @@ fn derive_key(password: &str, salt: &[u8], kdf: KdfParams) -> Result<Zeroizing<[
 }
 
 fn encrypt(session: &Session, plaintext: &str) -> Result<VaultFile, String> {
+    let Mode::Local { salt, kdf } = session.mode else { return Err("wrong_mode".into()) };
     let cipher = XChaCha20Poly1305::new(session.key.as_ref().into());
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
@@ -101,8 +157,8 @@ fn encrypt(session: &Session, plaintext: &str) -> Result<VaultFile, String> {
         .map_err(|_| "encrypt_failed".to_string())?;
     Ok(VaultFile {
         version: FORMAT_VERSION,
-        kdf: session.kdf,
-        salt: B64.encode(session.salt),
+        kdf,
+        salt: B64.encode(salt),
         nonce: B64.encode(nonce),
         ciphertext: B64.encode(ciphertext),
         attachments: BTreeMap::new(),
@@ -140,17 +196,28 @@ fn open_with_key(file: &VaultFile, key: Zeroizing<[u8; 32]>) -> Result<(String, 
             .map_err(|_| "wrong_password".to_string())?,
     );
     let text = String::from_utf8(plaintext.to_vec()).map_err(|_| "corrupt_vault")?;
-    Ok((text, Session { key, salt, kdf: file.kdf }))
+    Ok((text, Session { key, mode: Mode::Local { salt, kdf: file.kdf } }))
+}
+
+/// Parses a v1 vault file; other versions (an account file is v2) are refused.
+pub(crate) fn parse_file(raw: &str) -> Result<VaultFile, String> {
+    let file: VaultFile = serde_json::from_str(raw).map_err(|_| "invalid_vault".to_string())?;
+    file_salt(&file)?;
+    Ok(file)
 }
 
 fn read_file(path: &Path) -> Result<VaultFile, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read_failed:{e}"))?;
-    serde_json::from_str(&raw).map_err(|_| "invalid_vault".into())
+    parse_file(&raw)
 }
 
-/// Writes atomically: temp file + rename, so a crash never leaves a half-written vault.
 fn write_file(path: &Path, file: &VaultFile) -> Result<(), String> {
-    let json = serde_json::to_string(file).map_err(|e| e.to_string())?;
+    write_json_atomic(path, file)
+}
+
+/// Writes atomically: temp file + rename, so a crash never leaves a half-written file.
+pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("keyra.tmp");
     fs::write(&tmp, json).map_err(|e| format!("write_failed:{e}"))?;
     fs::rename(&tmp, path).map_err(|e| format!("write_failed:{e}"))
@@ -164,16 +231,25 @@ fn new_session(password: &str) -> Result<Session, String> {
     OsRng.fill_bytes(&mut salt);
     let kdf = KdfParams::default();
     let key = derive_key(password, &salt, kdf)?;
-    Ok(Session { key, salt, kdf })
+    Ok(Session { key, mode: Mode::Local { salt, kdf } })
 }
 
 #[tauri::command]
 pub fn vault_status(app: AppHandle, state: State<VaultState>) -> Result<VaultStatus, String> {
     let path = vault_path(&app)?;
+    let exists = path.exists();
+    let mode = if crate::account::cache::exists(&app)? {
+        "account"
+    } else if exists {
+        "local"
+    } else {
+        "none"
+    };
     Ok(VaultStatus {
-        exists: path.exists(),
+        exists,
         unlocked: state.0.lock().unwrap().is_some(),
         path: path.to_string_lossy().into_owned(),
+        mode,
     })
 }
 
@@ -205,7 +281,7 @@ pub fn vault_lock(state: State<VaultState>) {
 #[tauri::command]
 pub fn vault_save(app: AppHandle, state: State<VaultState>, data: String) -> Result<(), String> {
     let guard = state.0.lock().unwrap();
-    let session = guard.as_ref().ok_or("vault_locked")?;
+    let session = require_local(&guard)?;
     write_file(&vault_path(&app)?, &encrypt(session, &data)?)
 }
 
@@ -216,6 +292,7 @@ pub async fn vault_change_password(
     current: String,
     next: String,
 ) -> Result<(), String> {
+    refuse_account(&state)?;
     let path = vault_path(&app)?;
     let (data, old) = open(&read_file(&path)?, &current)?;
     let session = new_session(&next)?;
@@ -237,9 +314,7 @@ fn write_backup(app: &AppHandle, path: &Path) -> Result<(), String> {
 
 #[tauri::command]
 pub fn vault_export(app: AppHandle, state: State<VaultState>, path: String) -> Result<(), String> {
-    if state.0.lock().unwrap().is_none() {
-        return Err("vault_locked".into());
-    }
+    require_local(&state.0.lock().unwrap())?;
     write_backup(&app, Path::new(&path))
 }
 
@@ -259,6 +334,7 @@ pub async fn vault_import(app: AppHandle, state: State<'_, VaultState>, path: St
 /// Deletes the vault for good after checking `password`, returning the app to first-run setup.
 #[tauri::command]
 pub async fn vault_delete(app: AppHandle, state: State<'_, VaultState>, password: String) -> Result<(), String> {
+    refuse_account(&state)?;
     let path = vault_path(&app)?;
     open(&read_file(&path)?, &password)?;
     fs::remove_file(&path).map_err(|e| format!("delete_failed:{e}"))?;
@@ -273,9 +349,7 @@ pub async fn vault_delete(app: AppHandle, state: State<'_, VaultState>, password
 /// Copies the vault into `dir` as `keyra-auto-<stamp>.keyra` and keeps only the newest `keep` copies.
 #[tauri::command]
 pub fn vault_backup_auto(app: AppHandle, state: State<VaultState>, dir: String, stamp: String, keep: usize) -> Result<String, String> {
-    if state.0.lock().unwrap().is_none() {
-        return Err("vault_locked".into());
-    }
+    require_local(&state.0.lock().unwrap())?;
     if stamp.is_empty() || !stamp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err("backup_failed:invalid name".into());
     }
@@ -318,9 +392,18 @@ pub(crate) fn is_unlocked(state: &VaultState) -> bool {
     state.0.lock().unwrap().is_some()
 }
 
-/// The key of the unlocked vault, for wrapping with Windows Hello.
-pub(crate) fn session_key(state: &VaultState) -> Option<Zeroizing<[u8; 32]>> {
-    state.0.lock().unwrap().as_ref().map(|s| s.key.clone())
+/// The key of the unlocked local vault (also seals legacy attachments):
+/// `vault_locked` without a session, `wrong_mode` in account mode.
+pub(crate) fn local_key(state: &VaultState) -> Result<Zeroizing<[u8; 32]>, String> {
+    require_local(&state.0.lock().unwrap()).map(|s| s.key.clone())
+}
+
+/// The key Windows Hello wraps: the file key in local mode, the vault key in account mode.
+pub(crate) fn hello_key(state: &VaultState) -> Option<Zeroizing<[u8; 32]>> {
+    state.0.lock().unwrap().as_ref().map(|s| match &s.mode {
+        Mode::Local { .. } => s.key.clone(),
+        Mode::Account(a) => a.vault_key.clone(),
+    })
 }
 
 /// Opens the vault with a key unwrapped by Windows Hello.
@@ -329,6 +412,13 @@ pub(crate) fn unlock_with_key(app: &AppHandle, state: &VaultState, key: Zeroizin
     let (data, session) = open_with_key(&file, key)?;
     *state.0.lock().unwrap() = Some(session);
     Ok(data)
+}
+
+/// A v1 vault file as JSON, for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) fn sample_v1_json(password: &str, data: &str) -> String {
+    let session = new_session(password).unwrap();
+    serde_json::to_string(&encrypt(&session, data).unwrap()).unwrap()
 }
 
 #[cfg(test)]
