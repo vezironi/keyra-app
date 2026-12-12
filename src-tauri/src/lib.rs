@@ -1,6 +1,7 @@
 pub mod account;
 mod attachments;
 mod browser;
+mod clipboard;
 mod hello;
 mod shell;
 mod vault;
@@ -52,6 +53,7 @@ pub fn run() {
             vault::vault_retire,
             vault::vault_keep_aside,
             vault::write_pdf_file,
+            clipboard::clipboard_clear_if,
             account::cache::account_status,
             account::cache::account_unlock,
             account::cache::account_save,

@@ -431,6 +431,15 @@ export const api = {
     return name;
   },
 
+  /**
+   * Clears the clipboard only if it still holds `expected`; the comparison happens in Rust,
+   * so the webview never reads the clipboard. Returns whether it cleared.
+   */
+  clipboardClearIf: async (expected: string): Promise<boolean> => {
+    if (isTauri) return invoke("clipboard_clear_if", { expected });
+    return false;
+  },
+
   /** Writes a PDF (the recovery kit) to a path from the save dialog. */
   writePdf: async (path: string, bytes: Uint8Array): Promise<void> => {
     if (isTauri) return invoke("write_pdf_file", { path, bytes: Array.from(bytes) });
