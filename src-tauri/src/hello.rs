@@ -76,7 +76,7 @@ pub async fn hello_status(app: AppHandle) -> Result<HelloStatus, String> {
 
 #[tauri::command]
 pub async fn hello_enable(app: AppHandle, window: WebviewWindow, state: State<'_, VaultState>, message: String) -> Result<(), String> {
-    let key = vault::hello_key(&state).ok_or("vault_locked")?;
+    let key = vault::hello_key(&state, crate::account::cache::exists(&app)?)?;
     verify(&window, message).await?;
     let blob = platform::protect(key.as_ref())?;
     fs::write(key_path(&app)?, blob).map_err(|e| format!("write_failed:{e}"))

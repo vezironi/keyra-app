@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -116,6 +117,16 @@ fn require_local(session: &Option<Session>) -> Result<&Session, String> {
     }
 }
 
+/// Local-vault writes that would replace the session or the Hello key are refused
+/// while an account file exists (Hello follows the file, see `hello_key`).
+fn refuse_if_account_file(account_exists: bool) -> Result<(), String> {
+    if account_exists {
+        Err("wrong_mode".into())
+    } else {
+        Ok(())
+    }
+}
+
 fn refuse_account(state: &VaultState) -> Result<(), String> {
     match state.0.lock().unwrap().as_ref() {
         Some(s) if s.account().is_some() => Err("wrong_mode".into()),
@@ -123,10 +134,24 @@ fn refuse_account(state: &VaultState) -> Result<(), String> {
     }
 }
 
-/// The app data dir, or `KEYRA_DATA_DIR` when set (to run two instances side by side).
+/// `KEYRA_DATA_DIR`, honoured in debug builds only: it lets two dev instances run
+/// side by side with separate data (lib.rs then skips the single-instance plugin).
+/// Release builds always use the app data dir.
+pub(crate) fn data_dir_override() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("KEYRA_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
+}
+
+/// The app data dir, or the debug-only `KEYRA_DATA_DIR` override.
 pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let dir = match std::env::var_os("KEYRA_DATA_DIR").filter(|v| !v.is_empty()) {
-        Some(custom) => PathBuf::from(custom),
+    let dir = match data_dir_override() {
+        Some(custom) => custom,
         None => app.path().app_data_dir().map_err(|e| e.to_string())?,
     };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -219,7 +244,11 @@ fn write_file(path: &Path, file: &VaultFile) -> Result<(), String> {
 pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("keyra.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("write_failed:{e}"))?;
+    // Flushed to disk before the rename so a crash cannot leave an empty file in place.
+    let mut out = fs::File::create(&tmp).map_err(|e| format!("write_failed:{e}"))?;
+    out.write_all(json.as_bytes()).map_err(|e| format!("write_failed:{e}"))?;
+    out.sync_all().map_err(|e| format!("write_failed:{e}"))?;
+    drop(out);
     fs::rename(&tmp, path).map_err(|e| format!("write_failed:{e}"))
 }
 
@@ -255,6 +284,7 @@ pub fn vault_status(app: AppHandle, state: State<VaultState>) -> Result<VaultSta
 
 #[tauri::command]
 pub async fn vault_create(app: AppHandle, state: State<'_, VaultState>, password: String, data: String) -> Result<(), String> {
+    refuse_if_account_file(crate::account::cache::exists(&app)?)?;
     let path = vault_path(&app)?;
     if path.exists() {
         return Err("vault_exists".into());
@@ -321,6 +351,7 @@ pub fn vault_export(app: AppHandle, state: State<VaultState>, path: String) -> R
 /// Restores a backup: verifies it opens with `password`, then replaces the current vault.
 #[tauri::command]
 pub async fn vault_import(app: AppHandle, state: State<'_, VaultState>, path: String, password: String) -> Result<String, String> {
+    refuse_if_account_file(crate::account::cache::exists(&app)?)?;
     let mut file = read_file(Path::new(&path))?;
     let (data, session) = open(&file, &password)?;
     let attachments = std::mem::take(&mut file.attachments);
@@ -398,12 +429,16 @@ pub(crate) fn local_key(state: &VaultState) -> Result<Zeroizing<[u8; 32]>, Strin
     require_local(&state.0.lock().unwrap()).map(|s| s.key.clone())
 }
 
-/// The key Windows Hello wraps: the file key in local mode, the vault key in account mode.
-pub(crate) fn hello_key(state: &VaultState) -> Option<Zeroizing<[u8; 32]>> {
-    state.0.lock().unwrap().as_ref().map(|s| match &s.mode {
-        Mode::Local { .. } => s.key.clone(),
-        Mode::Account(a) => a.vault_key.clone(),
-    })
+/// The key Windows Hello wraps: the file key in local mode, the vault key in account
+/// mode. `hello_unlock` picks the mode by which file exists (`account.keyra` wins), so
+/// the session must match that rule or the wrapped key would be the wrong one.
+pub(crate) fn hello_key(state: &VaultState, account_exists: bool) -> Result<Zeroizing<[u8; 32]>, String> {
+    match state.0.lock().unwrap().as_ref() {
+        None => Err("vault_locked".into()),
+        Some(Session { key, mode: Mode::Local { .. } }) if !account_exists => Ok(key.clone()),
+        Some(Session { mode: Mode::Account(a), .. }) if account_exists => Ok(a.vault_key.clone()),
+        Some(_) => Err("wrong_mode".into()),
+    }
 }
 
 /// Opens the vault with a key unwrapped by Windows Hello.
@@ -424,6 +459,49 @@ pub(crate) fn sample_v1_json(password: &str, data: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state_with(session: Option<Session>) -> VaultState {
+        VaultState(Mutex::new(session))
+    }
+
+    #[test]
+    fn hello_key_follows_the_file_rule() {
+        let local = || Session { key: Zeroizing::new([1u8; 32]), mode: Mode::Local { salt: [0u8; 16], kdf: KdfParams::default() } };
+        let account = || Session {
+            key: Zeroizing::new([2u8; 32]),
+            mode: Mode::Account(AccountSession {
+                vault_key: Zeroizing::new([3u8; 32]),
+                server: "s".into(),
+                email: "e".into(),
+                session_id: None,
+                access: None,
+            }),
+        };
+        assert_eq!(*hello_key(&state_with(Some(local())), false).unwrap(), [1u8; 32]);
+        // A local session while account.keyra exists would wrap the wrong key.
+        assert_eq!(hello_key(&state_with(Some(local())), true).err().as_deref(), Some("wrong_mode"));
+        assert_eq!(*hello_key(&state_with(Some(account())), true).unwrap(), [3u8; 32]);
+        assert_eq!(hello_key(&state_with(Some(account())), false).err().as_deref(), Some("wrong_mode"));
+        assert_eq!(hello_key(&state_with(None), false).err().as_deref(), Some("vault_locked"));
+    }
+
+    #[test]
+    fn local_writes_refused_while_account_exists() {
+        assert_eq!(refuse_if_account_file(true).err().as_deref(), Some("wrong_mode"));
+        assert!(refuse_if_account_file(false).is_ok());
+    }
+
+    #[test]
+    fn atomic_write_replaces_file() {
+        let dir = std::env::temp_dir().join(format!("keyra-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("x.keyra");
+        write_json_atomic(&path, &serde_json::json!({"a": 1})).unwrap();
+        write_json_atomic(&path, &serde_json::json!({"a": 2})).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{\"a\":2}");
+        assert!(!path.with_extension("keyra.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn roundtrip_and_wrong_password() {

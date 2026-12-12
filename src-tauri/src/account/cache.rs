@@ -2,8 +2,15 @@
 //!
 //! ```json
 //! { "version": 2, "server": "...", "email": "...", "kdf": {m,t,p}, "salt": b64,
-//!   "wrappedVaultKey": EncBlob, "nonce": b64, "ciphertext": b64, "refresh": EncBlob | null }
+//!   "wrappedVaultKey": EncBlob, "meta": EncBlob, "nonce": b64, "ciphertext": b64,
+//!   "refresh": EncBlob | null }
 //! ```
+//!
+//! `server` and `email` are kept in the clear only so the lock screen can name the
+//! account. `meta` seals `{ server, email }` under the cache key (AAD
+//! `keyra-account-meta-v1`); an unlock uses only the sealed values and refuses the
+//! file (`corrupt_account`) when the clear copies differ, so editing the file cannot
+//! redirect tokens to another server.
 //!
 //! `ciphertext` seals the cache JSON (an opaque string owned by TypeScript) under
 //! `cacheKey = HKDF(vaultKey, "keyra-cache-v1")` with AAD `keyra-cache-v2`. `refresh`
@@ -52,6 +59,13 @@ const FORMAT_VERSION: u64 = 2;
 const CACHE_INFO: &str = "keyra-cache-v1";
 const CACHE_AAD: &str = "keyra-cache-v2";
 const REFRESH_AAD: &str = "keyra-refresh-v1";
+const META_AAD: &str = "keyra-account-meta-v1";
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Meta {
+    server: String,
+    email: String,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +76,8 @@ pub(crate) struct AccountFile {
     pub(crate) kdf: Kdf,
     salt: String,
     wrapped_vault_key: EncBlob,
+    /// `{ server, email }` sealed under the cache key; the authoritative copy.
+    meta: EncBlob,
     nonce: String,
     ciphertext: String,
     #[serde(default)]
@@ -94,6 +110,8 @@ fn build(
     refresh: Option<&str>,
 ) -> Result<AccountFile, String> {
     let ck = cache_key(vault_key);
+    let meta = Meta { server: server.to_string(), email: email.to_string() };
+    let meta_json = Zeroizing::new(serde_json::to_vec(&meta).map_err(|e| e.to_string())?);
     let mut file = AccountFile {
         version: FORMAT_VERSION as u32,
         server: server.to_string(),
@@ -101,6 +119,7 @@ fn build(
         kdf,
         salt: B64.encode(salt),
         wrapped_vault_key,
+        meta: crypto::seal(&ck, &meta_json, META_AAD)?,
         nonce: String::new(),
         ciphertext: String::new(),
         refresh: None,
@@ -188,17 +207,24 @@ fn write(app: &AppHandle, file: &AccountFile) -> Result<(), String> {
 
 // ---- session ---------------------------------------------------------------
 
-fn account_session(file: &AccountFile, vault_key: Zeroizing<[u8; 32]>) -> Session {
-    Session {
-        key: cache_key(&vault_key),
-        mode: Mode::Account(AccountSession {
-            vault_key,
-            server: file.server.clone(),
-            email: file.email.clone(),
-            session_id: None,
-            access: None,
-        }),
+/// The sealed `{ server, email }`; `corrupt_account` if it does not open or the clear copies differ.
+fn open_meta(file: &AccountFile, cache_key: &[u8; 32]) -> Result<Meta, String> {
+    let plain = crypto::open(cache_key, &file.meta, META_AAD).map_err(|_| "corrupt_account".to_string())?;
+    let meta: Meta = serde_json::from_slice(&plain).map_err(|_| "corrupt_account".to_string())?;
+    if meta.server != file.server || meta.email != file.email {
+        return Err("corrupt_account".into());
     }
+    Ok(meta)
+}
+
+/// An account session built only from the sealed metadata.
+fn account_session(file: &AccountFile, vault_key: Zeroizing<[u8; 32]>) -> Result<Session, String> {
+    let key = cache_key(&vault_key);
+    let Meta { server, email } = open_meta(file, &key)?;
+    Ok(Session {
+        key,
+        mode: Mode::Account(AccountSession { vault_key, server, email, session_id: None, access: None }),
+    })
 }
 
 /// The session if it is an account one.
@@ -235,8 +261,9 @@ pub(crate) fn create(
 ) -> Result<(), String> {
     let file = build(server, email, kdf, salt, wrapped_vault_key, &vault_key, cache, refresh)?;
     let mut guard = state.0.lock().unwrap();
+    let session = account_session(&file, vault_key)?;
     write(app, &file)?;
-    *guard = Some(account_session(&file, vault_key));
+    *guard = Some(session);
     Ok(())
 }
 
@@ -275,8 +302,8 @@ pub(crate) fn update_credentials(app: &AppHandle, state: &VaultState, kdf: Kdf, 
 /// A key that does not open the cache reports `wrong_password`.
 pub(crate) fn unlock_with_vault_key(app: &AppHandle, state: &VaultState, vault_key: Zeroizing<[u8; 32]>) -> Result<String, String> {
     let file = read(app)?;
-    let session = account_session(&file, vault_key);
-    let cache = open_cache(&file, &session.key).map_err(|_| "wrong_password".to_string())?;
+    let cache = open_cache(&file, &cache_key(&vault_key)).map_err(|_| "wrong_password".to_string())?;
+    let session = account_session(&file, vault_key)?;
     *state.0.lock().unwrap() = Some(session);
     Ok(cache.to_string())
 }
@@ -327,7 +354,7 @@ pub fn account_status(app: AppHandle, state: State<VaultState>) -> Result<Accoun
 pub async fn account_unlock(app: AppHandle, state: State<'_, VaultState>, password: String) -> Result<String, String> {
     let file = read(&app)?;
     let vault_key = unwrap_vault_key(&file, &password)?;
-    let session = account_session(&file, vault_key);
+    let session = account_session(&file, vault_key)?;
     let cache = open_cache(&file, &session.key)?;
     *state.0.lock().unwrap() = Some(session);
     Ok(cache.to_string())
@@ -444,6 +471,30 @@ mod tests {
         assert_eq!(*unwrap_vault_key(&file, "new password!").unwrap(), VK);
         assert_eq!(open_cache(&file, &ck).unwrap().as_str(), "{\"a\":1}");
         assert_eq!(read_refresh_blob(&file, &ck).unwrap().as_deref().map(String::as_str), Some("rt"));
+    }
+
+    #[test]
+    fn sealed_meta_feeds_the_session() {
+        let file = reparse(&sample("{}", None));
+        let json: serde_json::Value = serde_json::to_value(&file).unwrap();
+        assert!(json["meta"]["ciphertext"].is_string());
+        let session = account_session(&file, Zeroizing::new(VK)).unwrap();
+        let a = session.account().unwrap();
+        assert_eq!((a.server.as_str(), a.email.as_str()), ("https://api.keyra.app", "a@b.c"));
+    }
+
+    #[test]
+    fn tampered_clear_server_is_refused() {
+        let mut file = sample("{}", None);
+        file.server = "https://evil.example".into();
+        assert_eq!(account_session(&reparse(&file), Zeroizing::new(VK)).err().as_deref(), Some("corrupt_account"));
+        let mut file = sample("{}", None);
+        file.email = "x@evil.example".into();
+        assert_eq!(account_session(&file, Zeroizing::new(VK)).err().as_deref(), Some("corrupt_account"));
+        // The meta blob is bound to its AAD: the cache blob cannot stand in for it.
+        let mut file = sample("{}", None);
+        file.meta = EncBlob { nonce: file.nonce.clone(), ciphertext: file.ciphertext.clone() };
+        assert_eq!(account_session(&file, Zeroizing::new(VK)).err().as_deref(), Some("corrupt_account"));
     }
 
     #[test]

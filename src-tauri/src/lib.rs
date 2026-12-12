@@ -9,15 +9,20 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // A second launch (e.g. while Keyra sits in the tray) focuses the running window.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // A second launch (e.g. while Keyra sits in the tray) focuses the running window.
+    // Skipped when the debug-only KEYRA_DATA_DIR override is set, so two dev instances
+    // with separate data dirs can run side by side for sync testing.
+    if vault::data_dir_override().is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.show();
                 let _ = w.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(shell::shortcut_plugin())
         .plugin(shell::autostart_plugin())
         .plugin(tauri_plugin_opener::init())
