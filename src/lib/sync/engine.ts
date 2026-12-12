@@ -13,10 +13,12 @@
  * returned state after a push, the next run pulls those records, sees equal content, and
  * converges without pushing or duplicating anything.
  *
- * Callers apply a result only through `rebase(result, snapshot, current)`: `snapshot` is the
- * vault passed to `sync`, `current` the vault now (the user may have edited it while the run
- * was in flight, and a joined single-flight call returns a result built from another
- * caller's snapshot).
+ * Callers apply a result only through `rebase(result, current)`, with `current` the vault as
+ * it is now: the user may have edited it while the run was in flight, and a joined
+ * single-flight call gets a result built from the first caller's vault. `rebase` compares
+ * against the run's own snapshot (`result.snapshot`). After persisting the rebased state, the
+ * caller deletes the local attachment copies `rebase` lists (`applyRemovals`); the engine
+ * never deletes a local-only copy itself.
  */
 import type { RemoteAttachment } from "../api";
 import type { VaultData } from "../types";
@@ -112,6 +114,19 @@ export interface SyncResult {
   state: CacheState;
   data: VaultData;
   report: SyncReport;
+  /** The vault this run started from (the first caller's `local`). */
+  snapshot: VaultData;
+  /** Attachment ids whose local copy pulled changes made unreferenced (filtered by `rebase`). */
+  dropLocal: string[];
+  /** Pending ids the run dropped because its vault no longer referenced them. */
+  droppedPending: string[];
+}
+
+export interface Rebased {
+  state: CacheState;
+  data: VaultData;
+  /** Local attachment copies to delete after persisting (`applyRemovals`). */
+  removeLocal: string[];
 }
 
 export interface SyncOptions {
@@ -219,8 +234,12 @@ const running = new WeakMap<Transport, Promise<SyncResult>>();
  * `rebase`) exactly as after a success, show the error, and retry later with backoff.
  * `report.incomplete` is true whenever the run did not end with pull and push both empty:
  * after an error, or after `MAX_ROUNDS` rounds that kept conflicting; local changes then stay
- * dirty and the next sync continues. `report.skipped` lists records left out of this run
- * (they stay unsynced, so `hasUnsynced` stays true for them).
+ * dirty and the next sync continues. `report.skipped` lists records left out of this run:
+ * a skipped local change (`too_large`, `attachment_failed`, `type_mismatch`, or a dirty key
+ * whose server copy did not open) stays dirty, so `hasUnsynced` stays true for it; a server
+ * record that did not open or parse (`decrypt_failed`, `invalid_record`) on a key this device
+ * has not edited leaves nothing unsynced locally. It is tracked in `state.undecryptable`
+ * and retried on every run instead.
  */
 export function sync(state: CacheState, local: VaultData, t: Transport, opts: SyncOptions = {}): Promise<SyncResult> {
   const active = running.get(t);
@@ -275,20 +294,8 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) refs.add(a);
     return refs;
   };
-  /** Deletes local copies of attachments that pulled changes dropped and nothing references. */
-  const removeDropped = async () => {
-    if (dropped.size === 0) return;
-    const refs = referencedIds();
-    for (const id of dropped) {
-      if (refs.has(id)) continue;
-      try {
-        await t.removeLocalAttachment(id);
-      } catch {
-        /* a stray local file only */
-      }
-    }
-    dropped.clear();
-  };
+  /** Pending ids dropped because no local item references them (their local copy goes too). */
+  const droppedPending = new Set<string>();
 
   /**
    * Applies the server's copy of a record (pulled, or returned as a push conflict). Returns
@@ -386,7 +393,6 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
     }
     head = since;
     pulledOnce = true;
-    await removeDropped();
   };
 
   /** Pushes every dirty key; returns whether another round is needed. */
@@ -403,18 +409,14 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
 
     // Attachments: upload (or confirm: the upload treats `attachment_exists` as done) every
     // pending one a local item references, dirty or not; items using a failed one wait.
-    // Pending ids no item references any more are dropped, local copy included.
+    // Pending ids no item references any more are dropped (`rebase` decides about the file).
     const referenced = new Set<string>();
     for (const r of cur.values()) if (r.kind === "item") for (const a of attachmentIds(r.plain)) referenced.add(a);
     const uploadFailed = new Set<string>();
     for (const id of [...pending]) {
       if (!referenced.has(id)) {
         pending.delete(id);
-        try {
-          await t.removeLocalAttachment(id);
-        } catch {
-          /* a stray local file only */
-        }
+        droppedPending.add(id);
         continue;
       }
       try {
@@ -507,7 +509,6 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
           const o = byId.get(r.id)!;
           if (side) count(applyServer(o.key, o.kind, o.id, r.revision, side));
         }
-        await removeDropped();
       }
     }
 
@@ -562,7 +563,25 @@ async function run(state: CacheState, local: VaultData, t: Transport, opts: Sync
   report.skipped = [...skipped];
   const data = join(cur.values(), local);
   const cursor = pin === null ? head : Math.min(pin, head);
-  return { state: { v: 1, data, cursor, synced, pendingUploads: [...pending], undecryptable }, data, report };
+  return {
+    state: { v: 1, data, cursor, synced, pendingUploads: [...pending], undecryptable },
+    data,
+    report,
+    snapshot: local,
+    dropLocal: [...dropped],
+    droppedPending: [...droppedPending],
+  };
+}
+
+/** Deletes local attachment copies (`Rebased.removeLocal`) after the caller persisted; errors are ignored. */
+export async function applyRemovals(t: Transport, ids: string[]): Promise<void> {
+  for (const id of ids) {
+    try {
+      await t.removeLocalAttachment(id);
+    } catch {
+      /* a stray local file only */
+    }
+  }
 }
 
 /** Plain for comparing two versions of a key: prefs without `updatedAt` (split stamps it). */
@@ -573,7 +592,8 @@ function content(key: string, plain: string | null): string | null {
 }
 
 /**
- * Applies a sync result to the vault as it is now. Per key:
+ * Applies a sync result to the vault as it is now (`current`), relative to the run's own
+ * snapshot (`result.snapshot`, which for a joined call is not the joiner's vault). Per key:
  * - not edited while the run was in flight (`current` = `snapshot`): the result's version;
  * - edited, and the run left the key as it was in `snapshot`: the current version (it is
  *   dirty against `synced`, so the next sync pushes it on the right base revision);
@@ -581,11 +601,13 @@ function content(key: string, plain: string | null): string | null {
  *   result)`; it stays dirty when it differs from `synced` and is pushed next time.
  * Deletions on either side are versions like any other (absent = tombstone). Attachments the
  * current vault references but the snapshot did not were added during the run: they join
- * `pendingUploads`.
+ * `pendingUploads`, as do pending ids the run dropped that the rebased vault references again.
+ * `removeLocal` = the run's dropped ids that the rebased vault (live or trash) and
+ * `pendingUploads` no longer reference.
  */
-export function rebase(result: SyncResult, snapshot: VaultData, current: VaultData): { state: CacheState; data: VaultData } {
+export function rebase(result: SyncResult, current: VaultData): Rebased {
   const synced = result.state.synced;
-  const snap = localRecords(synced, snapshot);
+  const snap = localRecords(synced, result.snapshot);
   const now = localRecords(synced, current);
   const res = localRecords(synced, result.data);
   const out = new Map<string, PlainRecord>();
@@ -613,7 +635,12 @@ export function rebase(result: SyncResult, snapshot: VaultData, current: VaultDa
   const before = new Set<string>();
   for (const x of snap.values()) if (x.kind === "item") for (const id of attachmentIds(x.plain)) before.add(id);
   for (const x of now.values()) if (x.kind === "item") for (const id of attachmentIds(x.plain)) if (!before.has(id)) pending.add(id);
-  return { state: { ...result.state, data, pendingUploads: [...pending] }, data };
+  const refs = new Set<string>();
+  for (const x of out.values()) if (x.kind === "item") for (const id of attachmentIds(x.plain)) refs.add(id);
+  for (const id of result.droppedPending) if (refs.has(id)) pending.add(id);
+  for (const id of pending) refs.add(id);
+  const removeLocal = [...new Set([...result.dropLocal, ...result.droppedPending])].filter((id) => !refs.has(id));
+  return { state: { ...result.state, data, pendingUploads: [...pending] }, data, removeLocal };
 }
 
 function splitKey(key: string): [string, string] {

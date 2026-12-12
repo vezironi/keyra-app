@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { demoVault } from "../demo";
 import { emptyVault, migrate, newItem } from "../defaults";
 import type { Attachment, LoginItem, NoteItem, VaultData, VaultItem } from "../types";
-import { hasUnsynced, rebase, sync, type CacheState, type Transport } from "./engine";
+import { applyRemovals, hasUnsynced, rebase, sync, type CacheState, type Transport } from "./engine";
 import { FakeServer, fakeTransport, type FakeTransportOptions } from "./fakeServer";
 import { normalizeIds, PREFS_ID, split } from "./records";
 
@@ -34,9 +34,12 @@ class Device {
     this.t = fakeTransport(server, opts);
   }
   async sync() {
+    // The caller's contract: rebase onto the vault as it is now, persist, then remove files.
     const r = await sync(this.state, this.data, this.t, { now: () => this.now });
-    this.state = r.state;
-    this.data = r.data;
+    const { state, data, removeLocal } = rebase(r, this.data);
+    this.state = state;
+    this.data = data;
+    await applyRemovals(this.t, removeLocal);
     return r.report;
   }
   edit(f: (d: VaultData) => VaultData) {
@@ -631,7 +634,7 @@ describe("rebase", () => {
     const current = replaceItem(snapshot, x.id, (i) => ({ ...i, password: "pa", updatedAt: at(20) }));
     const res = await running;
     expect((res.data.items[0] as LoginItem).password).toBe("pb");
-    const { state, data } = rebase(res, snapshot, current);
+    const { state, data } = rebase(res, current);
     const i = data.items.find((v) => v.id === x.id) as LoginItem;
     expect(i.password).toBe("pa");
     expect(i.passwordHistory).toEqual([{ password: "pb", date: at(10) }]);
@@ -660,7 +663,7 @@ describe("rebase", () => {
     const snapshot = a.data;
     const res = await sync(a.state, snapshot, a.t);
     const current = replaceItem(snapshot, y.id, (i) => ({ ...i, notes: "local", updatedAt: at(6) }));
-    const { state, data } = rebase(res, snapshot, current);
+    const { state, data } = rebase(res, current);
     expect((data.items.find((i) => i.id === x.id) as NoteItem).notes).toBe("remote");
     expect((data.items.find((i) => i.id === y.id) as NoteItem).notes).toBe("local");
     a.state = state;
@@ -691,7 +694,7 @@ describe("rebase", () => {
       ...snapshot,
       items: [...snapshot.items.filter((i) => i.id !== y.id).map((i) => (i.id === x.id ? { ...i, notes: "kept", updatedAt: at(9) } : i)), z],
     };
-    const { state, data } = rebase(res, snapshot, current);
+    const { state, data } = rebase(res, current);
     expect(data.items.map((i) => i.id).sort()).toEqual([x.id, z.id].sort());
     expect(state.pendingUploads).toEqual([att.id]);
   });
@@ -701,9 +704,76 @@ describe("rebase", () => {
     const a = new Device(server, demo());
     const snapshot = a.data;
     const res = await sync(a.state, snapshot, a.t);
-    const { state, data } = rebase(res, snapshot, snapshot);
+    const { state, data, removeLocal } = rebase(res, snapshot);
     expect(data).toEqual(res.data);
     expect(state).toEqual(res.state);
+    expect(removeLocal).toEqual([]);
+  });
+
+  it("a joined call rebases from the run's snapshot: an edit made before joining is kept", async () => {
+    const server = new FakeServer();
+    const x = note("x", "v1");
+    const y = note("y", "v1");
+    const a = new Device(server, { ...emptyVault(), items: [x, y] });
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+    b.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, notes: "remote", updatedAt: at(5) })));
+    await b.sync();
+
+    const first = sync(a.state, a.data, a.t); // e.g. the focus trigger
+    const att = attachment();
+    // The user edits y (adding a file), then the save trigger joins the running sync.
+    const edited = replaceItem(a.data, y.id, (i) => ({ ...i, notes: "mine", attachments: [att], updatedAt: at(6) }));
+    const joined = sync(a.state, edited, a.t);
+    expect(joined).toBe(first);
+    const res = await joined;
+    expect(res.snapshot).not.toBe(edited);
+    const { state, data } = rebase(res, edited);
+    expect((data.items.find((i) => i.id === y.id) as NoteItem).notes).toBe("mine");
+    expect((data.items.find((i) => i.id === x.id) as NoteItem).notes).toBe("remote");
+    expect(state.pendingUploads).toEqual([att.id]);
+    expect(hasUnsynced(state, data)).toBe(true);
+  });
+
+  it("does not list a dropped local file the rebased vault still references", async () => {
+    const server = new FakeServer();
+    const att = attachment();
+    const x = { ...note("x"), attachments: [att] };
+    const a = new Device(server, { ...emptyVault(), items: [x] });
+    a.state = { ...a.state, pendingUploads: [att.id] };
+    await a.sync();
+    const b = new Device(server, emptyVault());
+    await b.sync();
+    b.edit((d) => replaceItem(d, x.id, (i) => ({ ...i, attachments: [], updatedAt: at(3) })));
+    await b.sync();
+
+    const snapshot = a.data;
+    const res = await sync(a.state, snapshot, a.t);
+    expect(res.dropLocal).toEqual([att.id]);
+    // While the run was in flight the user edited x, keeping the file (newer than b's edit).
+    const current = replaceItem(snapshot, x.id, (i) => ({ ...i, name: "renamed", updatedAt: at(9) }));
+    const { data, removeLocal } = rebase(res, current);
+    expect(data.items[0].attachments.map((v) => v.id)).toEqual([att.id]);
+    expect(removeLocal).toEqual([]);
+
+    // Without the concurrent edit, the file is listed for removal.
+    expect(rebase(res, snapshot).removeLocal).toEqual([att.id]);
+  });
+
+  it("re-adds a pending id the run dropped when the rebased vault references it", async () => {
+    const server = new FakeServer();
+    const a = new Device(server, emptyVault());
+    await a.sync();
+    const att = attachment();
+    a.state = { ...a.state, pendingUploads: [att.id] };
+    const snapshot = a.data; // the item referencing it is not in the run's vault yet
+    const res = await sync(a.state, snapshot, a.t);
+    expect(res.state.pendingUploads).toEqual([]);
+    const current: VaultData = { ...snapshot, items: [{ ...note("x"), attachments: [att] }] };
+    const { state, removeLocal } = rebase(res, current);
+    expect(state.pendingUploads).toEqual([att.id]);
+    expect(removeLocal).toEqual([]);
   });
 });
 
