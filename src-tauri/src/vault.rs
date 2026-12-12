@@ -452,6 +452,86 @@ pub fn read_text_file(path: String) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string())
 }
 
+/// An account session must be open: `vault_locked` without a session, `wrong_mode` in local mode.
+fn require_account_session(state: &VaultState) -> Result<(), String> {
+    match state.0.lock().unwrap().as_ref() {
+        None => Err("vault_locked".into()),
+        Some(s) if s.account().is_none() => Err("wrong_mode".into()),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Deletes `vault.keyra` (and its temp file) in `dir`, then the legacy attachment files
+/// `attachments/<id>.bin` of `legacy_ids`. Every id must be 32 lowercase hex characters
+/// (checked before anything is deleted); nothing else is touched. Missing files are fine.
+fn retire_files(dir: &Path, legacy_ids: &[String]) -> Result<(), String> {
+    if !legacy_ids.iter().all(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))) {
+        return Err("invalid_id".into());
+    }
+    let vault = dir.join(FILE_NAME);
+    match fs::remove_file(&vault) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("delete_failed:{e}")),
+        _ => {}
+    }
+    let _ = fs::remove_file(vault.with_extension("keyra.tmp"));
+    let atts = dir.join(crate::attachments::DIR);
+    for id in legacy_ids {
+        // A stray file at worst: the vault that referenced it is gone already.
+        let _ = fs::remove_file(atts.join(format!("{id}.bin")));
+    }
+    Ok(())
+}
+
+/// Renames `vault.keyra` in `dir` to `vault-left-<stamp>[-n].keyra` (never over an existing
+/// file); the legacy attachments stay where they are. Returns the new path.
+fn keep_aside(dir: &Path, stamp: u64) -> Result<PathBuf, String> {
+    let vault = dir.join(FILE_NAME);
+    if !vault.exists() {
+        return Err("read_failed:no local vault".into());
+    }
+    let target = (0..1000)
+        .map(|n| dir.join(if n == 0 { format!("vault-left-{stamp}.keyra") } else { format!("vault-left-{stamp}-{n}.keyra") }))
+        .find(|p| !p.exists())
+        .ok_or_else(|| "write_failed:no free name".to_string())?;
+    fs::rename(&vault, &target).map_err(|e| format!("write_failed:{e}"))?;
+    Ok(target)
+}
+
+/// Writes PDF bytes to a path the user picked in the save dialog (the recovery kit).
+fn write_pdf(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let is_pdf = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !is_pdf || !bytes.starts_with(b"%PDF-") || bytes.len() > 10 * 1024 * 1024 {
+        return Err("write_failed:not a pdf".into());
+    }
+    fs::write(path, bytes).map_err(|e| format!("write_failed:{e}"))
+}
+
+/// After a local vault moved into an account and synced: deletes `vault.keyra` and the
+/// legacy attachment files of `legacy_ids` (the ones that were converted and uploaded).
+/// No password check, but an account session must be open; the frontend calls this only
+/// after a sync that reached the server with nothing skipped.
+#[tauri::command]
+pub fn vault_retire(app: AppHandle, state: State<VaultState>, legacy_ids: Vec<String>) -> Result<(), String> {
+    require_account_session(&state)?;
+    retire_files(&data_dir(&app)?, &legacy_ids)
+}
+
+/// Joining an existing account without importing the local vault: keeps it as
+/// `vault-left-<stamp>.keyra` in the data dir (an ordinary vault file `vault_import` can
+/// open) instead of deleting it. Account session required. Returns the file's path.
+#[tauri::command]
+pub fn vault_keep_aside(app: AppHandle, state: State<VaultState>) -> Result<String, String> {
+    require_account_session(&state)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    keep_aside(&data_dir(&app)?, stamp).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// Saves the recovery kit PDF (built in the frontend) to the path from the save dialog.
+#[tauri::command]
+pub fn write_pdf_file(path: String, bytes: Vec<u8>) -> Result<(), String> {
+    write_pdf(Path::new(&path), &bytes)
+}
+
 pub(crate) fn is_unlocked(state: &VaultState) -> bool {
     state.0.lock().unwrap().is_some()
 }
@@ -553,6 +633,102 @@ mod tests {
         for bad in ["", "{}", "{\"data\":null}", "not json"] {
             assert_eq!(data_of_cache(bad).err().as_deref(), Some("invalid_vault"), "{bad}");
         }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("keyra-vault-{name}-{}-{}", std::process::id(), OsRng.next_u32()));
+        fs::create_dir_all(dir.join(crate::attachments::DIR)).unwrap();
+        dir
+    }
+
+    fn account_session() -> Session {
+        Session {
+            key: Zeroizing::new([2u8; 32]),
+            mode: Mode::Account(AccountSession { vault_key: Zeroizing::new([3u8; 32]), server: "s".into(), email: "e".into(), session_id: None, access: None }),
+        }
+    }
+
+    const A: &str = "0123456789abcdef0123456789abcdef";
+    const B: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn retire_needs_an_account_session() {
+        let local = Session { key: Zeroizing::new([1u8; 32]), mode: Mode::Local { salt: [0u8; 16], kdf: KdfParams::default() } };
+        assert_eq!(require_account_session(&state_with(None)).err().as_deref(), Some("vault_locked"));
+        assert_eq!(require_account_session(&state_with(Some(local))).err().as_deref(), Some("wrong_mode"));
+        assert!(require_account_session(&state_with(Some(account_session()))).is_ok());
+    }
+
+    #[test]
+    fn retire_deletes_the_vault_and_only_the_named_legacy_files() {
+        let dir = temp_dir("retire");
+        let atts = dir.join(crate::attachments::DIR);
+        fs::write(dir.join(FILE_NAME), "v").unwrap();
+        fs::write(dir.join("vault.keyra.tmp"), "t").unwrap();
+        fs::write(dir.join("account.keyra"), "acc").unwrap();
+        fs::write(dir.join("vault-left-1.keyra"), "kept").unwrap();
+        fs::write(atts.join(format!("{A}.bin")), "a").unwrap();
+        fs::write(atts.join(format!("{B}.bin")), "b").unwrap();
+        fs::write(atts.join("notes.txt"), "x").unwrap();
+        retire_files(&dir, &[A.to_string()]).unwrap();
+        assert!(!dir.join(FILE_NAME).exists());
+        assert!(!dir.join("vault.keyra.tmp").exists());
+        assert!(!atts.join(format!("{A}.bin")).exists());
+        // Everything else stays.
+        assert!(atts.join(format!("{B}.bin")).exists());
+        assert!(atts.join("notes.txt").exists());
+        assert!(dir.join("account.keyra").exists());
+        assert!(dir.join("vault-left-1.keyra").exists());
+        // Already retired (or never there): fine.
+        retire_files(&dir, &[A.to_string()]).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retire_refuses_ids_that_are_not_32_hex_before_deleting_anything() {
+        let dir = temp_dir("retire-bad");
+        let atts = dir.join(crate::attachments::DIR);
+        fs::write(dir.join(FILE_NAME), "v").unwrap();
+        fs::write(atts.join(format!("{A}.bin")), "a").unwrap();
+        for bad in ["../vault", "0123456789ABCDEF0123456789ABCDEF", "0f8fad5b-d9cb-469f-a165-70867728950e", "", "0123456789abcdef0123456789abcde/"] {
+            assert_eq!(retire_files(&dir, &[A.to_string(), bad.to_string()]).err().as_deref(), Some("invalid_id"), "{bad}");
+        }
+        assert!(dir.join(FILE_NAME).exists());
+        assert!(atts.join(format!("{A}.bin")).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_aside_renames_the_vault_and_leaves_attachments() {
+        let dir = temp_dir("aside");
+        let atts = dir.join(crate::attachments::DIR);
+        fs::write(dir.join(FILE_NAME), "v1").unwrap();
+        fs::write(atts.join(format!("{A}.bin")), "a").unwrap();
+        let first = keep_aside(&dir, 42).unwrap();
+        assert_eq!(first.file_name().unwrap(), "vault-left-42.keyra");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "v1");
+        assert!(!dir.join(FILE_NAME).exists());
+        assert!(atts.join(format!("{A}.bin")).exists());
+        // Same second again: never overwrites an earlier copy.
+        fs::write(dir.join(FILE_NAME), "v2").unwrap();
+        let second = keep_aside(&dir, 42).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "v2");
+        // Nothing to set aside.
+        assert!(keep_aside(&dir, 43).err().unwrap().starts_with("read_failed"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_writes_only_pdf_files() {
+        let dir = temp_dir("pdf");
+        let ok = dir.join("kit.pdf");
+        write_pdf(&ok, b"%PDF-1.3 x").unwrap();
+        assert_eq!(fs::read(&ok).unwrap(), b"%PDF-1.3 x");
+        assert_eq!(write_pdf(&dir.join("kit.exe"), b"%PDF-1.3").err().as_deref(), Some("write_failed:not a pdf"));
+        assert_eq!(write_pdf(&dir.join("kit.pdf"), b"MZ").err().as_deref(), Some("write_failed:not a pdf"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
