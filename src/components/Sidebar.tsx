@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
+  AlertTriangle,
   CalendarDays,
   ChartColumn,
   ChevronDown,
@@ -20,9 +21,10 @@ import {
 import type { Folder as FolderT, Page, VaultData, VaultFilter } from "../lib/types";
 import { cn, initials, nowIso, relativeSince, uid } from "../lib/format";
 import { analyze } from "../lib/security";
-import { useVault } from "../lib/store";
+import { useVault, type SyncIssue } from "../lib/store";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ITEM_TYPES, TYPE_COLOR, TYPE_ICON } from "./visuals";
-import { t } from "@/i18n";
+import { t, tDynamic } from "@/i18n";
 
 /** Colored rounded square with a white glyph, as in the macOS sidebar. */
 function Tile({ icon: Icon, color }: { icon: LucideIcon; color: string }) {
@@ -242,8 +244,36 @@ function useTick() {
   }, []);
 }
 
+/** Amber marker for records the last sync left out, with the reasons in a tooltip. */
+function SyncIssues({ issues, data }: { issues: SyncIssue[]; data: VaultData }) {
+  const names = new Map<string, string>();
+  for (const x of [...data.items, ...data.trash, ...data.folders, ...data.collections, ...data.subscriptions]) names.set(x.id, x.name);
+  const label = t("sync.issues", { count: issues.length });
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span role="img" aria-label={label} className="shrink-0 flex items-center gap-0.5 text-amber-600 dark:text-amber-400">
+          <AlertTriangle size={12} />
+          {issues.length}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-72">
+        <p className="font-semibold">{label}</p>
+        <ul className="mt-1">
+          {issues.slice(0, 10).map((i) => (
+            <li key={i.id} className="truncate">
+              {names.get(i.id) || i.id.slice(0, 8)}: {tDynamic(`sync.reason.${i.reason}`, t("sync.reason.unknown"))}
+            </li>
+          ))}
+          {issues.length > 10 && <li>…</li>}
+        </ul>
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 export function Sidebar() {
-  const { nav, navigate, data, saveState, savedAt } = useVault();
+  const { nav, navigate, data, saveState, savedAt, mode, sync } = useVault();
   useTick();
 
   const vaultActive = (f: VaultFilter) => nav.page === "vault" && JSON.stringify(nav.filter ?? { kind: "all" }) === JSON.stringify(f);
@@ -262,6 +292,38 @@ export function Sidebar() {
   const display = who || "Keyra";
   const status =
     saveState === "saving" ? t("ui.saving") : saveState === "error" ? t("ui.saveFailed") : t("ui.savedAgo", { when: relativeSince(savedAt) });
+
+  // Account mode shows the sync state instead (a failed save still wins: it is the more urgent one).
+  const account = mode === "account";
+  const syncText =
+    saveState === "error"
+      ? t("ui.saveFailed")
+      : sync.status === "syncing"
+        ? t("sync.syncing")
+        : sync.status === "offline"
+          ? t("sync.offline")
+          : sync.status === "error"
+            ? t("sync.error")
+            : sync.status === "relogin"
+              ? t("sync.relogin")
+              : sync.lastSyncedAt
+                ? t("sync.syncedAgo", { when: relativeSince(sync.lastSyncedAt) })
+                : t("sync.notYet");
+  const dot = account
+    ? saveState === "error" || sync.status === "error"
+      ? "bg-red-500"
+      : sync.status === "syncing"
+        ? "bg-amber-500 animate-pulse"
+        : sync.status === "relogin"
+          ? "bg-amber-500"
+          : sync.status === "offline"
+            ? "bg-fg-4"
+            : "bg-emerald-500"
+    : saveState === "error"
+      ? "bg-red-500"
+      : saveState === "saving"
+        ? "bg-amber-500 animate-pulse"
+        : "bg-emerald-500";
 
   return (
     <aside className="w-[248px] shrink-0 h-full flex flex-col bg-canvas border-r border-line">
@@ -327,8 +389,8 @@ export function Sidebar() {
       <button
         type="button"
         data-page="settings"
-        onClick={() => navigate("settings")}
-        title={t("ui.openSettings")}
+        onClick={() => (account && sync.status === "relogin" ? sync.setReloginOpen(true) : navigate("settings"))}
+        title={account && sync.status === "relogin" ? t("sync.reloginDialog.title") : t("ui.openSettings")}
         className={cn("shrink-0 flex items-center gap-3 px-4 h-[66px] border-t border-line text-left cursor-pointer transition-colors", nav.page === "settings" ? "bg-selected" : "hover:bg-hover")}
       >
         <span className="w-9 h-9 shrink-0 rounded-full flex items-center justify-center text-white text-[13px] font-semibold" style={{ background: "linear-gradient(180deg, #8a93aa, #6f7891)" }}>
@@ -337,8 +399,9 @@ export function Sidebar() {
         <span className="min-w-0 flex-1">
           <span className="block text-[13.5px] font-semibold text-fg truncate">{display}</span>
           <span className="flex items-center gap-1.5 text-[12.5px] text-fg-3">
-            <span className={cn("w-[7px] h-[7px] rounded-full shrink-0", saveState === "error" ? "bg-red-500" : saveState === "saving" ? "bg-amber-500 animate-pulse" : "bg-emerald-500")} />
-            <span className="truncate">{who ? status : `${t("ui.localVault")} · ${status}`}</span>
+            <span className={cn("w-[7px] h-[7px] rounded-full shrink-0", dot)} />
+            <span className="truncate">{account ? syncText : who ? status : `${t("ui.localVault")} · ${status}`}</span>
+            {account && sync.issues.length > 0 && <SyncIssues issues={sync.issues} data={data} />}
           </span>
         </span>
       </button>

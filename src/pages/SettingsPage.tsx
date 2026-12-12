@@ -3,11 +3,11 @@ import { save as saveDialog, open as openDialog } from "@tauri-apps/plugin-dialo
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import { Bell, Check, CircleDot, DatabaseBackup, Download, ExternalLink, FileInput, Fingerprint, FolderOpen, Keyboard, KeyRound, Loader2, Monitor, RefreshCw, Save, Palette, Plus, Puzzle, Repeat, ShieldCheck, SlidersHorizontal, Trash2, Upload, UserX, X, type LucideIcon } from "lucide-react";
 import type { AppFont, Settings } from "@/lib/types";
-import { useVault } from "@/lib/store";
+import { needsRelogin, useVault } from "@/lib/store";
 import { api, errorMessage, isTauri, BROWSER_PORT, CHROME_STORE_URL, type BrowserClient } from "@/lib/api";
 import { migrate } from "@/lib/defaults";
 import { mergeImport, parseExport, type ImportSource, type ParsedImport } from "@/lib/importers";
-import { writeAutoBackup } from "@/lib/backup";
+import { attachmentIds, writeAutoBackup } from "@/lib/backup";
 import { findUpdate, promptUpdate } from "@/lib/updater";
 import { getVersion } from "@tauri-apps/api/app";
 import { fetchRates } from "@/lib/rates";
@@ -589,7 +589,7 @@ function SubscriptionsSection({ draft, setDraft, set }: SectionProps & { setDraf
 }
 
 function BackupSection({ draft: { settings: s }, set }: SectionProps) {
-  const { data, update, replaceData, toast } = useVault();
+  const { data, update, replaceData, toast, mode, saveNow, sync } = useVault();
   const [importPath, setImportPath] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [backingUp, setBackingUp] = useState(false);
@@ -608,10 +608,13 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
   const backupNow = async () => {
     setBackingUp(true);
     try {
-      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep);
+      // Account mode exports the cache file: write pending edits into it first.
+      if (mode === "account") await saveNow();
+      const at = await writeAutoBackup(s.autoBackupDir, s.autoBackupKeep, mode === "account" ? { data, days: s.autoBackupDays } : undefined);
       update((d) => ({ ...d, lastAutoBackup: at }));
       toast(t("settings.backup.autoDone"), "success");
     } catch (e) {
+      if (needsRelogin(e)) sync.requireRelogin();
       toast(errorMessage(e), "error");
     } finally {
       setBackingUp(false);
@@ -632,9 +635,17 @@ function BackupSection({ draft: { settings: s }, set }: SectionProps) {
     try {
       const path = await saveDialog({ defaultPath: `keyra-${t("settings.backup.fileSlug")}-${todayKey()}.keyra`, filters });
       if (!path) return;
-      await api.exportTo(path);
-      toast(t("settings.backup.exported"), "success");
+      if (mode === "account") {
+        await saveNow();
+        const { missing } = await api.account.exportTo(path, attachmentIds(data));
+        if (missing.length) toast(t("settings.backup.exportedMissing", { count: missing.length }), "error");
+        else toast(t("settings.backup.exported"), "success");
+      } else {
+        await api.exportTo(path);
+        toast(t("settings.backup.exported"), "success");
+      }
     } catch (e) {
+      if (needsRelogin(e)) sync.requireRelogin();
       toast(errorMessage(e), "error");
     }
   };

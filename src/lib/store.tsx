@@ -2,9 +2,40 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { writeText, clear } from "@tauri-apps/plugin-clipboard-manager";
 import type { Page, VaultData, VaultFilter } from "./types";
 import { api, errorMessage, isTauri } from "./api";
+import { applyRemovals, rebase, sync as runEngine, type CacheState, type SyncResult, type Transport } from "./sync/engine";
+import { createScheduler, type RunOutcome, type Scheduler } from "./sync/schedule";
+import { createTransport } from "./sync/transport";
+import { serializeCache } from "./sync/cache";
+import { canonicalJson } from "./sync/records";
 import { t } from "@/i18n";
 
 export type SaveState = "saved" | "saving" | "error";
+
+export type SyncStatus = "idle" | "syncing" | "offline" | "error" | "relogin";
+
+/** A record left out of sync: `reason` is the engine's code (`decrypt_failed`, `too_large`, ...). */
+export interface SyncIssue {
+  reason: string;
+  id: string;
+}
+
+export interface SyncInfo {
+  status: SyncStatus;
+  /** When a run last finished without an error (ms); 0 = not yet this session. */
+  lastSyncedAt: number;
+  /** Runs a sync now (or joins the one in flight). Local mode: no-op. */
+  run: () => Promise<void>;
+  /** Records the last run skipped plus server records this device cannot open. */
+  issues: SyncIssue[];
+  /** The error code behind `status === "error"`. */
+  error: string;
+  reloginOpen: boolean;
+  setReloginOpen: (open: boolean) => void;
+  /** Signed in again: back to idle and sync. */
+  relogged: () => void;
+  /** `session_expired` / `password_changed_local_failed` seen anywhere: stop syncing, ask to sign in. */
+  requireRelogin: () => void;
+}
 
 export interface Nav {
   page: Page;
@@ -30,6 +61,9 @@ interface VaultContextValue {
   savedAt: number;
   /** Writes pending changes now instead of after the debounce. */
   saveNow: () => Promise<void>;
+  /** `account`: the vault is the account cache and syncs. */
+  mode: "local" | "account";
+  sync: SyncInfo;
   nav: Nav;
   navigate: (page: Page, focusId?: string, filter?: VaultFilter) => void;
   back: () => void;
@@ -54,6 +88,8 @@ export function useVault(): VaultContextValue {
 
 interface ProviderProps {
   initial: VaultData;
+  /** Account mode: the cache state read at unlock (its `data` is `initial`). */
+  account?: CacheState;
   onLock: () => void;
   onDeleted: () => void;
   toast: VaultContextValue["toast"];
@@ -61,43 +97,94 @@ interface ProviderProps {
   children: ReactNode;
 }
 
-export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, children }: ProviderProps) {
+const RELOGIN_ERRORS = new Set(["session_expired", "password_changed_local_failed"]);
+
+const codeOf = (e: unknown) => (typeof e === "string" ? e : e instanceof Error ? e.message : "unknown");
+
+/** True for the errors that need the user to sign in again (open the re-login dialog). */
+export const needsRelogin = (e: unknown) => RELOGIN_ERRORS.has(codeOf(e));
+
+/** `report.skipped` (`reason:id`) plus `state.undecryptable` (`kind:id`), one entry per id. */
+function issuesOf(skipped: string[], undecryptable: string[] = []): SyncIssue[] {
+  const out = new Map<string, SyncIssue>();
+  for (const s of skipped) {
+    const i = s.indexOf(":");
+    const id = i < 0 ? s : s.slice(i + 1);
+    out.set(id, { reason: i < 0 ? "unknown" : s.slice(0, i), id });
+  }
+  for (const k of undecryptable) {
+    const id = k.slice(k.indexOf(":") + 1);
+    if (!out.has(id)) out.set(id, { reason: "decrypt_failed", id });
+  }
+  return [...out.values()];
+}
+
+export function VaultProvider({ initial, account, onLock, onDeleted, toast, openSearch, children }: ProviderProps) {
   const [data, setData] = useState(initial);
   const [saveState, setSaveState] = useState<SaveState>("saved");
   const [savedAt, setSavedAt] = useState(() => Date.now());
   // Back/forward history of the pages and vault filters visited this session.
   const [history, setHistory] = useState<{ stack: Nav[]; index: number }>({ stack: [{ page: "vault", filter: { kind: "all" } }], index: 0 });
   const nav = history.stack[history.index];
+  /** The vault as it is now (state can lag a render behind; sync results rebase onto this). */
+  const dataRef = useRef(initial);
   const pending = useRef<VaultData | null>(null);
   const timer = useRef<number | undefined>(undefined);
   const clipTimer = useRef<number | undefined>(undefined);
+  /** Writes run one at a time, in order. */
+  const writes = useRef<Promise<void>>(Promise.resolve());
+
+  // Account mode only.
+  const mode = account ? "account" : "local";
+  const cacheState = useRef<CacheState | null>(account ?? null);
+  const transport = useRef<Transport | null>(null);
+  const scheduler = useRef<Scheduler | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("idle");
+  const [lastSyncedAt, setLastSyncedAt] = useState(0);
+  const [issues, setIssues] = useState<SyncIssue[]>(() => issuesOf([], account?.undecryptable));
+  const [syncError, setSyncError] = useState("");
+  const [reloginOpen, setReloginOpen] = useState(false);
+  /** The last settled status, so a toast fires once per transition, not per retry. */
+  const settled = useRef<SyncStatus>("idle");
+
+  /**
+   * Persists `d`: the local vault file, or the account cache paired with the sync state of
+   * this moment (serialized now, so a later rebase cannot pair new state with older data).
+   */
+  const write = useCallback((d: VaultData) => {
+    const st = cacheState.current;
+    const json = st ? serializeCache(st, d) : JSON.stringify(d);
+    const p = writes.current.then(() => (st ? api.account.save(json) : api.save(json)));
+    writes.current = p.catch(() => {});
+    return p;
+  }, []);
 
   const flush = useCallback(async () => {
     const snapshot = pending.current;
     if (!snapshot) return;
     pending.current = null;
     try {
-      await api.save(JSON.stringify(snapshot));
+      await write(snapshot);
       setSaveState(pending.current ? "saving" : "saved");
       setSavedAt(Date.now());
+      scheduler.current?.afterSave();
     } catch (e) {
       setSaveState("error");
       toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
     }
-  }, [toast]);
+  }, [toast, write]);
 
   const update = useCallback(
     (fn: (d: VaultData) => VaultData) => {
-      setData((prev) => {
-        const next = fn(prev);
-        if (next !== prev) {
-          pending.current = next;
-          setSaveState("saving");
-          window.clearTimeout(timer.current);
-          timer.current = window.setTimeout(flush, 350);
-        }
-        return next;
-      });
+      const prev = dataRef.current;
+      const next = fn(prev);
+      if (next === prev) return;
+      dataRef.current = next;
+      setData(next);
+      pending.current = next;
+      setSaveState("saving");
+      window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(flush, 350);
     },
     [flush],
   );
@@ -105,11 +192,130 @@ export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, c
   const replaceData = useCallback((d: VaultData) => {
     window.clearTimeout(timer.current);
     pending.current = null;
+    dataRef.current = d;
     setData(d);
     setSaveState("saved");
   }, []);
 
+  const settle = useCallback(
+    (next: SyncStatus, error = "") => {
+      setSyncStatus(next);
+      setSyncError(error);
+      if (next !== settled.current) {
+        if (next === "offline") toast(t("errors.offline"), "error");
+        else if (next === "error") toast(t("sync.failed", { error: errorMessage(error) }), "error");
+      }
+      // Only explicit actions reach this again while paused, so asking each time is fine.
+      if (next === "relogin") setReloginOpen(true);
+      settled.current = next;
+    },
+    [toast],
+  );
+
+  /** One engine run: sync, rebase onto the vault as it is now, persist, then drop local copies. */
+  const runSync = async (): Promise<RunOutcome> => {
+    const tr = transport.current;
+    const st = cacheState.current;
+    if (!tr || !st) return "stop";
+    setSyncStatus("syncing");
+    let r: SyncResult;
+    try {
+      r = await runEngine(st, dataRef.current, tr);
+    } catch (e) {
+      if (transport.current !== tr) return "stop";
+      settle("error", codeOf(e));
+      return "retry";
+    }
+    // Locked (or remounted) meanwhile: drop the result; the next run converges from the server.
+    if (transport.current !== tr) return "stop";
+
+    const rb = rebase(r, dataRef.current);
+    cacheState.current = rb.state;
+    if (canonicalJson(rb.data) !== canonicalJson(dataRef.current)) {
+      dataRef.current = rb.data;
+      setData(rb.data);
+      // A debounced save still queued must write the rebased vault, not the older one.
+      if (pending.current) pending.current = rb.data;
+    }
+    try {
+      await write(dataRef.current);
+      await applyRemovals(tr, rb.removeLocal);
+    } catch (e) {
+      setSaveState("error");
+      toast(t("toast.saveFailed", { error: errorMessage(e) }), "error");
+      settle("error", codeOf(e));
+      return "retry";
+    }
+    setIssues(issuesOf(r.report.skipped, rb.state.undecryptable));
+
+    const err = r.report.error;
+    if (!err) {
+      if (!r.report.incomplete) setLastSyncedAt(Date.now());
+      settle("idle");
+      return r.report.incomplete ? "incomplete" : "ok";
+    }
+    if (err === "offline") {
+      settle("offline");
+      return "retry";
+    }
+    if (RELOGIN_ERRORS.has(err)) {
+      settle("relogin");
+      return "stop";
+    }
+    if (err === "vault_locked") {
+      // Locking is under way; leave the status as it was.
+      setSyncStatus(settled.current);
+      return "stop";
+    }
+    settle("error", err);
+    return "retry";
+  };
+  const runRef = useRef(runSync);
+  runRef.current = runSync;
+
+  // Account mode: a fresh Transport and scheduler per session; the first sync runs on unlock.
+  useEffect(() => {
+    if (!account) return;
+    const tr = createTransport();
+    transport.current = tr;
+    const s = createScheduler({ run: () => runRef.current(), hasFocus: () => document.hasFocus() });
+    scheduler.current = s;
+    const onFocus = () => s.focus();
+    window.addEventListener("focus", onFocus);
+    // Deferred so React's dev double-mount never starts two runs on two transports.
+    const first = window.setTimeout(() => void s.now(), 0);
+    return () => {
+      window.clearTimeout(first);
+      window.removeEventListener("focus", onFocus);
+      s.dispose();
+      if (transport.current === tr) transport.current = null;
+      if (scheduler.current === s) scheduler.current = null;
+    };
+    // The session (and so `account`) is fixed for the provider's lifetime.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const runNow = useCallback(async () => {
+    await scheduler.current?.now();
+  }, []);
+
+  const requireRelogin = useCallback(() => {
+    if (!account) return;
+    settle("relogin");
+    scheduler.current?.stop();
+  }, [account, settle]);
+
+  const relogged = useCallback(() => {
+    setReloginOpen(false);
+    settle("idle");
+    void scheduler.current?.now();
+  }, [settle]);
+
   const lock = useCallback(async () => {
+    // Stop syncing first: a run finishing after this is dropped (see runSync).
+    scheduler.current?.dispose();
+    scheduler.current = null;
+    transport.current = null;
     window.clearTimeout(timer.current);
     await flush();
     await api.lock();
@@ -174,8 +380,22 @@ export function VaultProvider({ initial, onLock, onDeleted, toast, openSearch, c
     return () => window.removeEventListener("beforeunload", handler);
   }, [flush]);
 
+  const sync: SyncInfo = {
+    status: syncStatus,
+    lastSyncedAt,
+    run: runNow,
+    issues,
+    error: syncError,
+    reloginOpen,
+    setReloginOpen,
+    relogged,
+    requireRelogin,
+  };
+
   return (
-    <VaultContext.Provider value={{ data, update, replaceData, saveState, savedAt, saveNow, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch }}>
+    <VaultContext.Provider
+      value={{ data, update, replaceData, saveState, savedAt, saveNow, mode, sync, nav, navigate, back, forward, canBack: history.index > 0, canForward: history.index < history.stack.length - 1, lock, deleteAccount, toast, copy, openSearch }}
+    >
       {children}
     </VaultContext.Provider>
   );

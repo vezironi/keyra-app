@@ -14,9 +14,11 @@ interface Props {
   onUnlocked: (json: string) => void;
   /** The vault on disk is the test account (mirrored before unlock), so its password can be shown. */
   testAccount?: boolean;
+  /** Unlock opens the account cache (`account_unlock`) instead of the local vault. */
+  account?: boolean;
 }
 
-export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
+export function LockScreen({ mode, onUnlocked, testAccount, account }: Props) {
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
@@ -54,7 +56,7 @@ export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
         await api.create(password, json);
         onUnlocked(json);
       } else {
-        onUnlocked(await api.unlock(password));
+        onUnlocked(await (account ? api.account.unlock(password) : api.unlock(password)));
       }
     } catch (err) {
       setError(errorMessage(err));
@@ -80,7 +82,7 @@ export function LockScreen({ mode, onUnlocked, testAccount }: Props) {
     }
   };
 
-  const showTest = !isDemo && (mode === "setup" || testAccount);
+  const showTest = !isDemo && !account && (mode === "setup" || testAccount);
 
   return (
     <div className="h-full flex items-center justify-center p-6 bg-canvas">

@@ -69,7 +69,7 @@ function ToolbarButton({ label, onClick, disabled, children }: { label: string; 
 }
 
 export function VaultPage() {
-  const { data, update, nav, toast, back, forward, canBack, canForward, lock, saveNow, saveState } = useVault();
+  const { data, update, nav, toast, back, forward, canBack, canForward, lock, saveNow, saveState, mode, sync: syncInfo } = useVault();
   const filter: VaultFilter = nav.filter ?? { kind: "all" };
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(nav.focusId ?? null);
@@ -175,6 +175,12 @@ export function VaultPage() {
   };
 
   const sync = async () => {
+    // Account mode: a real sync; the status line reports how it went.
+    if (mode === "account") {
+      await saveNow();
+      await syncInfo.run();
+      return;
+    }
     setSyncing(true);
     await saveNow();
     window.setTimeout(() => setSyncing(false), 600);
@@ -223,8 +229,8 @@ export function VaultPage() {
           </label>
 
           <div className="ml-auto flex items-center gap-1 shrink-0">
-            <ToolbarButton label={t("ui.syncNow")} onClick={sync}>
-              <RefreshCw size={18} className={cn((syncing || saveState === "saving") && "animate-spin")} />
+            <ToolbarButton label={t(mode === "account" ? "sync.now" : "ui.syncNow")} onClick={sync}>
+              <RefreshCw size={18} className={cn((mode === "account" ? syncInfo.status === "syncing" : syncing || saveState === "saving") && "animate-spin")} />
             </ToolbarButton>
             <ToolbarButton label={t("nav.lockHint")} onClick={lock}>
               <Lock size={18} />

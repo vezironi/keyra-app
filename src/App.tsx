@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { toast as sonner } from "sonner";
 import { isPermissionGranted, sendNotification } from "@tauri-apps/plugin-notification";
 import { listen } from "@tauri-apps/api/event";
@@ -8,9 +8,11 @@ import { api, errorMessage, isTauri } from "./lib/api";
 import { backupDue, writeAutoBackup } from "./lib/backup";
 import { expiredTrash, purge } from "./lib/trash";
 import { fetchRates, ratesDue } from "./lib/rates";
-import { migrate } from "./lib/defaults";
+import { emptyVault, migrate } from "./lib/defaults";
+import type { CacheState } from "./lib/sync/engine";
+import { freshCache, parseCache, serializeCache } from "./lib/sync/cache";
 import { applyUpdate, findUpdate, promptUpdate, updatesSupported } from "./lib/updater";
-import { VaultProvider, useVault, type Toast } from "./lib/store";
+import { VaultProvider, needsRelogin, useVault, type Toast } from "./lib/store";
 import { DEMO_PASSWORD, isDemo } from "./lib/demo";
 import { daysUntilNext, isBilling, reconcile } from "./lib/subscriptions";
 import { formatMoney, relativeDays, setDateFormat } from "./lib/format";
@@ -22,6 +24,8 @@ import { CommandPalette } from "./components/CommandPalette";
 import { BrowserBridge } from "./components/BrowserBridge";
 import { DemoBanner } from "./components/DemoBanner";
 import { TestBanner } from "./components/TestBanner";
+import { ReloginDialog } from "./components/ReloginDialog";
+import { Button } from "./components/kit";
 import { cardMonthsLeft } from "./components/visuals";
 import { LockScreen } from "./pages/LockScreen";
 import { Dashboard } from "./pages/Dashboard";
@@ -34,7 +38,15 @@ import { SecurityPage } from "./pages/SecurityPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { ReportsPage } from "./pages/ReportsPage";
 
-type Phase = { kind: "loading" } | { kind: "setup" } | { kind: "locked" } | { kind: "unlocked"; data: VaultData; session: number };
+type VaultKind = "local" | "account";
+
+type Phase =
+  | { kind: "loading" }
+  | { kind: "setup" }
+  | { kind: "locked"; mode: VaultKind }
+  | { kind: "unlocked"; data: VaultData; session: number; account?: CacheState }
+  /** Account mode: the cache opened but is not a cache the engine can use. */
+  | { kind: "cacheError" };
 
 /**
  * Appearance preferences live in the encrypted vault, but the lock screen is shown
@@ -141,6 +153,9 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, []);
 
+  /** Which vault the lock screen opens; known from `vault_status`. */
+  const mode = useRef<VaultKind>("local");
+
   useEffect(() => {
     api
       .status()
@@ -153,7 +168,8 @@ export default function App() {
             /* password changed in this tab; show the lock screen */
           }
         }
-        setPhase({ kind: s.exists ? "locked" : "setup" });
+        mode.current = s.mode === "account" ? "account" : "local";
+        setPhase(s.mode === "account" || s.exists ? { kind: "locked", mode: mode.current } : { kind: "setup" });
       })
       .catch(() => setPhase({ kind: "setup" }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -172,6 +188,16 @@ export default function App() {
   }, []);
 
   const onUnlocked = (json: string) => {
+    if (mode.current === "account") {
+      // An unreadable cache must never read as an empty vault (that would sync as "delete everything").
+      let account: CacheState;
+      try {
+        account = parseCache(json);
+      } catch {
+        return setPhase({ kind: "cacheError" });
+      }
+      return setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+    }
     const data = migrate(JSON.parse(json));
     setPhase({ kind: "unlocked", data, session: Date.now() });
   };
@@ -179,8 +205,23 @@ export default function App() {
   const onLock = useCallback(() => {
     clearGeneratorHistory();
     setSearchOpen(false);
-    setPhase({ kind: "locked" });
+    setPhase({ kind: "locked", mode: mode.current });
   }, []);
+
+  /** Cache error: start over from the server (the unreadable cache is replaced). */
+  const redownload = async () => {
+    const account = freshCache(emptyVault());
+    await api.account.save(serializeCache(account, account.data));
+    setPhase({ kind: "unlocked", data: account.data, account, session: Date.now() });
+  };
+
+  /** Cache error: remove the account from this device. */
+  const signOut = async () => {
+    await api.account.logout();
+    const s = await api.status();
+    mode.current = s.mode === "account" ? "account" : "local";
+    setPhase(s.mode === "account" || s.exists ? { kind: "locked", mode: mode.current } : { kind: "setup" });
+  };
 
   return (
     <TooltipProvider delayDuration={400}>
@@ -189,9 +230,12 @@ export default function App() {
           <Loader2 className="animate-spin" />
         </div>
       )}
-      {(phase.kind === "setup" || phase.kind === "locked") && <LockScreen key={lang} mode={phase.kind === "setup" ? "setup" : "unlock"} onUnlocked={onUnlocked} testAccount={prefs.testAccount} />}
+      {(phase.kind === "setup" || phase.kind === "locked") && (
+        <LockScreen key={lang} mode={phase.kind === "setup" ? "setup" : "unlock"} account={phase.kind === "locked" && phase.mode === "account"} onUnlocked={onUnlocked} testAccount={prefs.testAccount} />
+      )}
+      {phase.kind === "cacheError" && <CacheError onRedownload={redownload} onSignOut={signOut} />}
       {phase.kind === "unlocked" && (
-        <VaultProvider key={phase.session} initial={phase.data} onLock={onLock} onDeleted={onDeleted} toast={toast} openSearch={() => setSearchOpen(true)}>
+        <VaultProvider key={phase.session} initial={phase.data} account={phase.account} onLock={onLock} onDeleted={onDeleted} toast={toast} openSearch={() => setSearchOpen(true)}>
           {/* Keyed by language so a language switch re-renders every page. */}
           <Shell key={lang} searchOpen={searchOpen} setSearchOpen={setSearchOpen} onPrefsChange={onPrefsChange} />
         </VaultProvider>
@@ -203,7 +247,7 @@ export default function App() {
 }
 
 function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boolean; setSearchOpen: (v: boolean) => void; onPrefsChange: (p: Prefs) => void }) {
-  const { data, update, nav, lock, toast } = useVault();
+  const { data, update, nav, lock, toast, mode, saveNow, sync } = useVault();
   const { autoBackupDays, autoBackupDir, autoBackupKeep } = data.settings;
   const lastAutoBackup = useRef(data.lastAutoBackup);
   lastAutoBackup.current = data.lastAutoBackup;
@@ -262,17 +306,23 @@ function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boole
   }, [update]);
 
   // Automatic backups: checked shortly after unlock (once pending saves are on disk) and hourly.
+  // Account mode exports the (already encrypted) account cache through `account_export`.
+  const { requireRelogin } = sync;
+  const vault = useRef(data);
+  vault.current = data;
   useEffect(() => {
     if (!isTauri || !autoBackupDays || !autoBackupDir) return;
     let failed = false;
     const run = async () => {
       if (failed || !backupDue(autoBackupDays, autoBackupDir, lastAutoBackup.current)) return;
       try {
-        const at = await writeAutoBackup(autoBackupDir, autoBackupKeep);
+        if (mode === "account") await saveNow();
+        const at = await writeAutoBackup(autoBackupDir, autoBackupKeep, mode === "account" ? { data: vault.current, days: autoBackupDays } : undefined);
         update((d) => ({ ...d, lastAutoBackup: at }));
       } catch (e) {
         // Report once per session instead of every hour.
         failed = true;
+        if (needsRelogin(e)) requireRelogin();
         toast(t("settings.backup.autoFailed", { error: errorMessage(e) }), "error");
       }
     };
@@ -282,7 +332,7 @@ function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boole
       window.clearTimeout(first);
       window.clearInterval(id);
     };
-  }, [autoBackupDays, autoBackupDir, autoBackupKeep, update, toast]);
+  }, [autoBackupDays, autoBackupDir, autoBackupKeep, update, toast, mode, saveNow, requireRelogin]);
 
   // Desktop reminders, each sent once per billing date (or once per card expiry).
   useEffect(() => {
@@ -378,7 +428,44 @@ function Shell({ searchOpen, setSearchOpen, onPrefsChange }: { searchOpen: boole
         </main>
       </div>
       <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} />
+      {mode === "account" && <ReloginDialog />}
       {isTauri && browserIntegration && <BrowserBridge />}
+    </div>
+  );
+}
+
+function CacheError({ onRedownload, onSignOut }: { onRedownload: () => Promise<void>; onSignOut: () => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const act = (f: () => Promise<void>) => async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await f();
+    } catch (e) {
+      setError(errorMessage(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="h-full flex items-center justify-center p-6 bg-canvas">
+      <div className="w-full max-w-sm flex flex-col gap-4 rounded-xl border border-line bg-surface p-5 animate-pop-in">
+        <div className="flex items-center gap-2.5 text-amber-700 dark:text-amber-300">
+          <AlertTriangle size={18} className="shrink-0" />
+          <h1 className="text-base font-semibold text-fg">{t("sync.cacheError.title")}</h1>
+        </div>
+        <p className="text-sm text-fg-3">{t("sync.cacheError.desc")}</p>
+        {error && <p className="text-sm font-medium text-red-600 dark:text-red-400">{error}</p>}
+        <div className="flex flex-col gap-2">
+          <Button variant="primary" onClick={act(onRedownload)} disabled={busy}>
+            {busy && <Loader2 size={16} className="animate-spin" />}
+            {t("sync.cacheError.redownload")}
+          </Button>
+          <Button onClick={act(onSignOut)} disabled={busy}>
+            {t("sync.cacheError.signOut")}
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
