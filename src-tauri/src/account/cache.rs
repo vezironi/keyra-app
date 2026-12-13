@@ -696,3 +696,7 @@ mod tests {
         assert!(parse("not json").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "ios_fixtures_test.rs"]
+mod ios_fixtures;
