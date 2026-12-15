@@ -85,7 +85,7 @@ export function SubmitButton({ busy, disabled, children }: { busy: boolean; disa
   );
 }
 
-/** Email plus the server address under "Advanced" (default https://api.keyra.app). */
+/** Email plus the server address under "Advanced" (default https://api.keyra.live). */
 export function EmailFields({
   email,
   setEmail,

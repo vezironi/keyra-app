@@ -28,7 +28,7 @@ export interface AccountStatus {
 }
 
 /** The hosted Keyra server; self-hosters and development override it per account. */
-export const DEFAULT_SERVER = "https://api.keyra.app";
+export const DEFAULT_SERVER = "https://api.keyra.live";
 
 /** Language of the server's mails. */
 export type MailLang = "tr" | "en";
