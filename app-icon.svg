@@ -1,20 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2a2a2a"/><stop offset="1" stop-color="#0a0a0a"/>
+    <linearGradient id="b" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8466F8"/><stop offset="0.5" stop-color="#6045F2"/><stop offset="1" stop-color="#3B2BC6"/>
     </linearGradient>
-    <linearGradient id="fg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d4d4d4"/>
-    </linearGradient>
-    <linearGradient id="hl" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff" stop-opacity=".18"/><stop offset=".5" stop-color="#ffffff" stop-opacity="0"/>
-    </linearGradient>
+    <radialGradient id="g0" cx="0.5" cy="-0.08" r="0.62">
+      <stop offset="0" stop-color="#FFC58C" stop-opacity="0.95"/><stop offset="1" stop-color="#FFC58C" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g1" cx="1" cy="1.05" r="0.6">
+      <stop offset="0" stop-color="#2A1D9A" stop-opacity="0.55"/><stop offset="1" stop-color="#2A1D9A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="g2" cx="0" cy="1.05" r="0.5">
+      <stop offset="0" stop-color="#4B33D9" stop-opacity="0.4"/><stop offset="1" stop-color="#4B33D9" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="m" maskUnits="userSpaceOnUse" x="-50" y="-50" width="200" height="200">
+      <rect x="-50" y="-50" width="200" height="200" fill="#fff"/>
+      <ellipse cx="40.5" cy="66" rx="5.5" ry="9" fill="#000"/>
+      <ellipse cx="59.5" cy="66" rx="5.5" ry="9" fill="#000"/>
+    </mask>
   </defs>
-  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#bg)"/>
-  <rect x="42" y="42" width="940" height="940" rx="222" fill="none" stroke="url(#hl)" stroke-width="4"/>
-  <g transform="translate(512 512) scale(0.9) translate(-500 -500)">
-  <path d="M388.0,253.5 A158,158 0 1 1 252.6,396.2" fill="none" stroke="#f5f5f5" stroke-width="64" stroke-linecap="round"/>
-  <path d="M304.8,265.2 L384.2,183.4 L403.7,322.0 Z" fill="#f5f5f5" stroke="#f5f5f5" stroke-width="18" stroke-linejoin="round"/>
-  <path d="M521.7,521.7 L790,790" stroke="#f5f5f5" stroke-width="64" stroke-linecap="round"/>
-  <path d="M661.2,661.2 L734.8,587.7 M747.1,747.1 L800.8,693.3" stroke="#f5f5f5" stroke-width="64" stroke-linecap="round"/></g>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#b)"/>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#g0)"/>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#g1)"/>
+  <rect x="40" y="40" width="944" height="944" rx="224" fill="url(#g2)"/>
+  <g transform="translate(512 512) scale(5.8528) translate(-50 -50.75)">
+    <g mask="url(#m)">
+      <path d="M32,46 V31 A18,18 0 0 1 68,31 V46" fill="none" stroke="#fff" stroke-width="11"/>
+      <rect x="16" y="40" width="68" height="54" rx="20" fill="#fff"/>
+    </g>
+  </g>
 </svg>
