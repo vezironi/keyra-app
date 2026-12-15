@@ -32,18 +32,22 @@ jobs:
             os: macos-latest
             target: x86_64-apple-darwin
             args: --target x86_64-apple-darwin --bundles app,dmg
+          # The oldest supported image, so the packages also run on older distributions (glibc).
+          - name: Linux
+            os: ubuntu-22.04
+            args: --bundles deb,appimage
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -52,6 +56,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl file wget patchelf libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

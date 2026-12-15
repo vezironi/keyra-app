@@ -6,7 +6,7 @@
 
 **Your passwords and subscriptions, in one encrypted vault.**
 
-A local-first desktop password manager and subscription tracker. No cloud, no account: your data never leaves your device.
+A local-first desktop password manager and subscription tracker. Keep everything on your device, or sync it end-to-end encrypted with an optional account.
 
 [![Release](https://img.shields.io/github/v/release/vezironi/keyra-app?style=flat-square&color=6366f1)](https://github.com/vezironi/keyra-app/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/vezironi/keyra-app/total?style=flat-square&color=10b981)](https://github.com/vezironi/keyra-app/releases)
@@ -27,8 +27,8 @@ A local-first desktop password manager and subscription tracker. No cloud, no ac
 <td width="50%" valign="top">
 
 ### 🔑 Password vault
-- Logins, cards, secure notes and identities
-- Folders, quick search and command palette
+- Logins, cards, secure notes, identities and SSH keys
+- Folders, collections, quick search and command palette
 - Built-in **TOTP (2FA)** codes
 - Encrypted file attachments (up to 50 MB)
 - Password generator
@@ -71,6 +71,10 @@ A local-first desktop password manager and subscription tracker. No cloud, no ac
 </tr>
 </table>
 
+### 🔄 Optional account and sync
+
+Sync items, subscriptions and attachments between your devices, end-to-end encrypted. Accounts come with a recovery kit, two-step verification and remote sign-out, and you can point the app at your own server.
+
 ### 📦 Import from anywhere
 
 Bitwarden · 1Password · LastPass · Dashlane · KeePass / KeePassXC · Chrome / Edge / Brave · Firefox · generic CSV
@@ -79,7 +83,7 @@ Scheduled automatic backups to a folder of your choice. Available in **English**
 
 ## 🔒 Security
 
-Keyra is **zero-knowledge** and **local-first**. The vault is a single encrypted file on your device.
+Keyra is **zero-knowledge** and **local-first**. A local vault is a single encrypted file that never leaves your device. With an account, data is encrypted on your device before it is synced; the server never sees your master password or the contents of your vault.
 
 | | |
 |---|---|
@@ -91,10 +95,10 @@ Keyra is **zero-knowledge** and **local-first**. The vault is a single encrypted
 | **Browser bridge** | Loopback only, rejects web pages; in-app pairing approval and a 256-bit token |
 | **Breach check** | Only the first 5 characters of a SHA-1 hash are sent |
 
-The app only talks to the network for breach checks (`api.pwnedpasswords.com`), exchange rates (`api.frankfurter.dev`) and site icons.
+The app talks to the network for breach checks (`api.pwnedpasswords.com`), exchange rates (`api.frankfurter.dev`), site icons (`icons.duckduckgo.com`), update checks (GitHub), error reports (Sentry) and, only if you use an account, the Keyra server (`api.keyra.live`) or your own.
 
 > [!IMPORTANT]
-> There is no password recovery. If you forget your master password, the vault can't be decrypted. Keep backups.
+> A local vault has no password recovery: if you forget your master password, it can't be decrypted. With an account, the recovery kit is the only way back in. Keep backups.
 
 ## 📥 Installation
 
@@ -102,7 +106,7 @@ Grab the latest installer from the [**Releases**](https://github.com/vezironi/ke
 
 | Platform | File |
 |---|---|
-| Windows | `.exe` installer or `.msi` |
+| Windows | `.exe` installer |
 | macOS | `.dmg` |
 | Linux | `.AppImage` / `.deb` |
 
