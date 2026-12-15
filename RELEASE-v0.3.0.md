@@ -38,4 +38,4 @@ A local vault still has no password recovery; the recovery kit works for account
 | Linux (other) | `Keyra_0.3.0_amd64.AppImage` |
 | Browser extension | [Chrome Web Store](https://chromewebstore.google.com/detail/keyra/gjffghmmielhahajjgildpkpdpeikiha) |
 
-> Already on 0.2.0 or 0.2.1? Keyra will offer the update in the app; you don't need to download anything. We recommend exporting a backup before connecting your vault to an account.
+> Already on 0.2.0 or 0.2.1? Keyra updates itself the next time it starts; you don't need to download anything. If you turned automatic updates off, it asks you first. We recommend exporting a backup before connecting your vault to an account.
