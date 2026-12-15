@@ -1,13 +1,16 @@
 /**
- * Keyra mark: a key whose bow is a renewal arrow — the vault and the subscriptions
- * it tracks. Same geometry as the app icon (app-icon.svg), drawn in currentColor.
+ * Keyra mark: a padlock with two eyes. Same geometry as the app icon
+ * (app-icon.svg), drawn in currentColor; the eyes are cut out of the body.
  */
 export function LogoMark({ size = 16, className }: { size?: number; className?: string }) {
   return (
-    <svg width={size} height={size} viewBox="196 168 660 660" fill="none" className={className} aria-hidden="true">
-      <path d="M388,253.5 A158,158 0 1 1 252.6,396.2" stroke="currentColor" strokeWidth="64" strokeLinecap="round" />
-      <path d="M304.8,265.2 L384.2,183.4 L403.7,322 Z" fill="currentColor" stroke="currentColor" strokeWidth="18" strokeLinejoin="round" />
-      <path d="M521.7,521.7 L790,790 M661.2,661.2 L734.8,587.7 M747.1,747.1 L800.8,693.3" stroke="currentColor" strokeWidth="64" strokeLinecap="round" />
+    <svg width={size} height={size} viewBox="5 5.75 90 90" fill="none" className={className} aria-hidden="true">
+      <path d="M32,46 V31 A18,18 0 0 1 68,31 V46" stroke="currentColor" strokeWidth="11" />
+      <path
+        fill="currentColor"
+        fillRule="evenodd"
+        d="M36,40 H64 A20,20 0 0 1 84,60 V74 A20,20 0 0 1 64,94 H36 A20,20 0 0 1 16,74 V60 A20,20 0 0 1 36,40 Z M35,66 a5.5,9 0 1 0 11,0 a5.5,9 0 1 0 -11,0 Z M54,66 a5.5,9 0 1 0 11,0 a5.5,9 0 1 0 -11,0 Z"
+      />
     </svg>
   );
 }
