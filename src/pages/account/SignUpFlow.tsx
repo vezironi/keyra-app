@@ -6,10 +6,32 @@ import { finishLink, linkLocalVault, prepareLocalVault, type MoveResult, type Pr
 import { freshCache, serializeCache } from "@/lib/sync/cache";
 import type { CacheState } from "@/lib/sync/engine";
 import type { VaultData } from "@/lib/types";
+import { legalLinks } from "@/lib/links";
+import { openExternal } from "@/pages/vault/ItemDetail";
 import { t } from "@/i18n";
 import { Busy, checkNewPassword, CodeInput, EmailFields, ErrorText, FlowCard, mailLang, NewPasswordFields, Notice, SubmitButton } from "./common";
 import { RecoveryKit } from "./RecoveryKit";
 import { importMarker, moveDeps, MoveOutcomeView, SkippedList } from "./moves";
+
+/** Terms and privacy notice, readable before the email address leaves the device. */
+function LegalNote({ server }: { server: string }) {
+  const links = legalLinks(server, mailLang());
+  if (!links) return null;
+  const link = "font-semibold text-fg-2 underline underline-offset-2 hover:text-fg cursor-pointer";
+  return (
+    <div className="flex flex-col gap-1.5 text-xs font-medium text-fg-3">
+      <p>{t("onboard.signUp.legal")}</p>
+      <div className="flex flex-wrap gap-x-4 gap-y-1">
+        <button type="button" className={link} onClick={() => openExternal(links.terms)}>
+          {t("onboard.signUp.terms")}
+        </button>
+        <button type="button" className={link} onClick={() => openExternal(links.privacy)}>
+          {t("onboard.signUp.privacy")}
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export interface SignUpProps {
   /** The unlocked local vault to link to the new account (from Settings). */
@@ -143,6 +165,7 @@ export function SignUpFlow({ local, onCancel, onDone, onRolledBack, onSignIn }: 
           <SubmitButton busy={busy} disabled={!email.trim()}>
             {t("onboard.sendCode")}
           </SubmitButton>
+          <LegalNote server={server} />
         </FlowCard>
       );
   }

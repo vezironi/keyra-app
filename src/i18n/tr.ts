@@ -475,6 +475,9 @@ export const tr = {
       create: "Hesabı oluştur",
       desc: "Kasan şifrelenir ve cihazların arasında eşitlenir. Keyra ana parolanı hiçbir zaman göremez.",
       linkDesc: "Bu bilgisayardaki kasan yeni hesaba aktarılır.",
+      legal: "Hesap açarak kullanım koşullarını kabul edersin. Verilerinin nasıl işlendiğini gizlilik bildiriminde okuyabilirsin.",
+      privacy: "Gizlilik bildirimi (KVKK)",
+      terms: "Kullanım koşulları",
       title: "Hesap oluştur",
     },
     skipped: {

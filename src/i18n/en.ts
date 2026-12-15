@@ -476,6 +476,9 @@ export const en: Dictionary = {
       create: "Create account",
       desc: "Your vault is encrypted and syncs across your devices. Keyra never sees your master password.",
       linkDesc: "This computer's vault is moved into the new account.",
+      legal: "By creating an account you accept the Terms of Service. The privacy notice explains how your data is processed.",
+      privacy: "Privacy notice",
+      terms: "Terms of Service",
       title: "Create an account",
     },
     skipped: {
